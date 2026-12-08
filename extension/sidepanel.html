@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Watch Party</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span id="statusDot" class="dot disconnected"></span>
+      <div>
+        <div class="title">Watch Party</div>
+        <div id="statusText" class="subtitle">Disconnected</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="rttBadge" class="badge">-- ms</span>
+      <button id="btnSettings" class="icon-btn" title="Server Settings">&#9881;</button>
+    </div>
+  </header>
+
+  <section id="settingsPanel" class="card hidden">
+    <label class="field-label" for="serverUrlInput">WebSocket Server URL</label>
+    <div class="row">
+      <input id="serverUrlInput" type="text" placeholder="ws://localhost:8080" />
+      <button id="btnSaveServer" class="btn secondary">Save</button>
+    </div>
+    <div class="hint">Changes apply on next connect (stored in chrome.storage.local).</div>
+  </section>
+
+  <section class="card binding-card">
+    <div class="binding-info">
+      <div class="field-label">Bound Video Tab</div>
+      <div id="boundTabLabel" class="bound-title">Not bound</div>
+      <div id="boundVideoLabel" class="hint">Open a YouTube or HTML5 video tab and bind it.</div>
+    </div>
+    <div class="binding-actions">
+      <button id="btnBindTab" class="btn secondary">Bind This Tab</button>
+      <button id="btnCallTab" class="btn ghost" title="Focus pinned session tab">Session Tab</button>
+    </div>
+  </section>
+
+  <div id="errorBanner" class="error-banner hidden"></div>
+
+  <section id="lobbyView" class="card">
+    <label class="field-label" for="nameInput">Your Name</label>
+    <input id="nameInput" type="text" maxlength="32" placeholder="Enter your name" />
+
+    <button id="btnCreateRoom" class="btn primary full">Create Room</button>
+
+    <div class="divider"><span>or join with code</span></div>
+
+    <div class="row">
+      <input id="codeInput" type="text" maxlength="6" placeholder="K9X4P2" class="code-input" />
+      <button id="btnJoinRoom" class="btn secondary">Join</button>
+    </div>
+  </section>
+
+  <section id="roomView" class="room-view hidden">
+    <div class="card room-header">
+      <div>
+        <div class="field-label">Room Code</div>
+        <div class="room-code-row">
+          <span id="roomCodeText" class="room-code">------</span>
+          <button id="btnCopyInvite" class="btn tiny secondary">Copy Code</button>
+        </div>
+        <div id="partnerStatus" class="hint">Waiting for partner…</div>
+      </div>
+      <button id="btnLeaveRoom" class="btn danger tiny">Leave</button>
+    </div>
+
+    <div id="chatFeed" class="chat-feed"></div>
+
+    <form id="chatForm" class="chat-form">
+      <input id="chatInput" type="text" maxlength="1000" placeholder="Send a message…" autocomplete="off" />
+      <button type="submit" class="btn primary">Send</button>
+    </form>
+  </section>
+
+  <script src="config.js"></script>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

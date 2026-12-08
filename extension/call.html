@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Watch Party — Active Session</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 28px auto;
+      max-width: 540px;
+      padding: 0 16px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #0f1117;
+      color: #eef2f7;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 18px;
+      font-weight: 700;
+    }
+    .subtitle {
+      margin: 0 0 16px;
+      color: #94a3b8;
+    }
+    .card {
+      background: #171b24;
+      border: 1px solid #262d3b;
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 12px;
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 6px 14px;
+    }
+    .label { color: #94a3b8; }
+    .val {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      word-break: break-all;
+    }
+    .log-title {
+      color: #94a3b8;
+      font-size: 12px;
+      margin-bottom: 6px;
+    }
+    #log {
+      background: #0a0c10;
+      border: 1px solid #222834;
+      border-radius: 8px;
+      padding: 10px;
+      height: 220px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <h1>Watch Party Session Owner</h1>
+  <p class="subtitle">
+    Keep this pinned tab open while watching. It maintains the WebSocket sync connection even when your video enters fullscreen. Use the Watch Party Side Panel for controls and chat.
+  </p>
+
+  <div class="card">
+    <span class="label">Connection:</span>
+    <span id="statusVal" class="val">disconnected</span>
+
+    <span class="label">Server URL:</span>
+    <span id="serverVal" class="val">-</span>
+
+    <span class="label">Room Code:</span>
+    <span id="roomVal" class="val">-</span>
+
+    <span class="label">Partner:</span>
+    <span id="partnerVal" class="val">-</span>
+
+    <span class="label">Latency:</span>
+    <span id="latencyVal" class="val">-</span>
+
+    <span class="label">Bound Tab:</span>
+    <span id="boundVal" class="val">none</span>
+  </div>
+
+  <div class="log-title">Session Log (also in DevTools console)</div>
+  <div id="log"></div>
+
+  <script src="config.js"></script>
+  <script src="call.js"></script>
+</body>
+</html>

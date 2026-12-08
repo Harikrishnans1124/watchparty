@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+
+# Screenshots & local captures
+Screenshot*
+/*.png
+/*.jpg
+/*.jpeg
+/*.gif
+/*.webp
+/*.mp4
+/*.mov
+
+# Extension packages / keys
+*.zip
+*.crx
+*.pem
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Grant Camera &amp; Mic Permission</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #111318;
+      color: #f1f3f5;
+      max-width: 480px;
+      margin: 48px auto;
+      padding: 20px;
+      line-height: 1.5;
+    }
+    button {
+      padding: 10px 16px;
+      border: none;
+      border-radius: 6px;
+      background: #2563eb;
+      color: #fff;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #status {
+      margin-top: 14px;
+      padding: 10px;
+      border-radius: 6px;
+      background: #181c24;
+      border: 1px solid #2a303c;
+      font-family: ui-monospace, monospace;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <h2>Grant Camera &amp; Microphone Permission</h2>
+  <p>If the Side Panel blocked the permission prompt, grant camera and microphone access here, then close this tab and click <strong>Start Cam &amp; Mic</strong> in the Side Panel.</p>
+  <button id="btnGrant">Request Cam &amp; Mic Permission</button>
+  <div id="status">Waiting for click...</div>
+
+  <script src="config.js"></script>
+  <script src="permission.js"></script>
+</body>
+</html>

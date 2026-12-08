@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Watch Party",
+  "version": "0.1.0",
+  "description": "Private 1-on-1 watch party extension for YouTube and HTML5 video.",
+  "permissions": ["sidePanel", "tabs", "scripting", "storage", "activeTab"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Watch Party"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["config.js", "content.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}

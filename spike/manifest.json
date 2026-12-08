@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Watch Party - Stage 0 Spike",
+  "version": "0.0.1",
+  "description": "Stage 0 throwaway spike: test Side Panel getUserMedia, fullscreen survival, and Document PiP.",
+  "permissions": ["sidePanel"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Watch Party Spike"
+  }
+}
