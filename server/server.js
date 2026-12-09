@@ -147,6 +147,10 @@ function removePeerFromCurrentRoom(ws, notifyPartner = true) {
   if (wasBuffering && room.bufferingPeers.size === 0 && room.snapshot.playing) {
     room.snapshot.updatedAtMs = Date.now();
   }
+  if (room.hostPeerId === removedPeerId) {
+    const nextHost = room.peers.values().next().value;
+    room.hostPeerId = nextHost ? nextHost.peerId : null;
+  }
   log(`Peer ${removedName} (${removedPeerId}) left room ${room.code}. Remaining: ${room.peers.size}`);
 
   if (notifyPartner) {
@@ -173,6 +177,7 @@ function handleCreateRoom(ws, msg) {
 
   const room = {
     code,
+    hostPeerId: peerId,
     peers: new Map(),
     bufferingPeers: new Map(),
     seq: 0,
@@ -198,6 +203,7 @@ function handleCreateRoom(ws, msg) {
     type: 'room_created',
     code,
     peerId,
+    isHost: true,
     iceServers,
   });
 }
@@ -267,15 +273,23 @@ function handleJoinRoom(ws, msg) {
   }
 
   const peerId = crypto.randomUUID();
+  if (!room.hostPeerId || room.peers.size === 0 || (replacedSameClient && !partner)) {
+    room.hostPeerId = peerId;
+  } else if (replacedSameClient && partner && room.hostPeerId !== partner.peerId) {
+    room.hostPeerId = peerId;
+  }
+  const isHost = peerId === room.hostPeerId;
+
   room.peers.set(peerId, { peerId, clientId, name, ws });
   ws._meta = { roomCode: code, peerId, name, clientId };
 
-  log(`Peer ${name} (${peerId}) joined room ${code} (replaced=${replacedSameClient})`);
+  log(`Peer ${name} (${peerId}) joined room ${code} (replaced=${replacedSameClient}, isHost=${isHost})`);
 
   sendJson(ws, {
     type: 'room_joined',
     code,
     peerId,
+    isHost,
     partnerName: partner ? partner.name : null,
     snapshot: buildSnapshot(room),
     iceServers,
@@ -285,6 +299,7 @@ function handleJoinRoom(ws, msg) {
     sendJson(partner.ws, {
       type: 'peer_joined',
       name,
+      isHost: partner.peerId === room.hostPeerId,
     });
   }
 }
@@ -519,6 +534,72 @@ function handleChat(ws, msg) {
   });
 }
 
+function handleReaction(ws, msg) {
+  const meta = ws._meta;
+  const room = meta?.roomCode ? rooms.get(meta.roomCode) : null;
+  if (!room) {
+    sendError(ws, 'NOT_IN_ROOM', 'Join a room first.');
+    return;
+  }
+  const emoji = sanitizeString(msg.emoji, '', 16);
+  if (!emoji) return;
+
+  log(`Room ${room.code} reaction ${emoji} by ${meta.name}`);
+  relayToOthers(room, meta.peerId, {
+    type: 'reaction',
+    from: meta.peerId,
+    name: meta.name,
+    emoji,
+  });
+}
+
+function handleRtcSignal(ws, msg) {
+  const meta = ws._meta;
+  const room = meta?.roomCode ? rooms.get(meta.roomCode) : null;
+  if (!room) {
+    sendError(ws, 'NOT_IN_ROOM', 'Join a room first.');
+    return;
+  }
+
+  if (msg.type === 'rtc_offer' || msg.type === 'rtc_answer') {
+    const expectedType = msg.type === 'rtc_offer' ? 'offer' : 'answer';
+    const sdp = msg.sdp;
+    if (
+      !sdp ||
+      typeof sdp !== 'object' ||
+      sdp.type !== expectedType ||
+      typeof sdp.sdp !== 'string' ||
+      !sdp.sdp
+    ) {
+      sendError(ws, 'INVALID_MESSAGE', `Invalid ${msg.type} payload.`);
+      return;
+    }
+    log(`Room ${room.code} ${msg.type} from ${meta.name}`);
+    relayToOthers(room, meta.peerId, {
+      type: msg.type,
+      from: meta.peerId,
+      sdp: { type: sdp.type, sdp: sdp.sdp },
+    });
+    return;
+  }
+
+  if (msg.type === 'rtc_ice') {
+    const cand = msg.candidate;
+    if (
+      cand !== null &&
+      (!cand || typeof cand !== 'object' || typeof cand.candidate !== 'string')
+    ) {
+      sendError(ws, 'INVALID_MESSAGE', 'Invalid rtc_ice candidate.');
+      return;
+    }
+    relayToOthers(room, meta.peerId, {
+      type: 'rtc_ice',
+      from: meta.peerId,
+      candidate: cand,
+    });
+  }
+}
+
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -598,6 +679,14 @@ wss.on('connection', (ws) => {
         break;
       case 'chat':
         handleChat(ws, msg);
+        break;
+      case 'reaction':
+        handleReaction(ws, msg);
+        break;
+      case 'rtc_offer':
+      case 'rtc_answer':
+      case 'rtc_ice':
+        handleRtcSignal(ws, msg);
         break;
       case 'leave':
         removePeerFromCurrentRoom(ws, true);

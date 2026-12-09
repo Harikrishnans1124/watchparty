@@ -416,6 +416,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
 
+      case 'focus_bound_tab': {
+        if (state.boundTabId === null) {
+          sendResponse({ ok: false });
+          return;
+        }
+        try {
+          const tab = await chrome.tabs.get(state.boundTabId);
+          await chrome.tabs.update(tab.id, { active: true });
+          if (tab.windowId !== undefined) {
+            await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+          }
+          sendResponse({ ok: true });
+        } catch {
+          sendResponse({ ok: false });
+        }
+        break;
+      }
+
       case 'ensure_call_and_forward': {
         if (state.boundTabId === null) {
           await bindActiveTab(msg.windowId);
@@ -590,7 +608,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'apply_remote_state':
       case 'apply_drift_tick':
       case 'request_video_state':
-      case 'set_buffering_banner': {
+      case 'set_buffering_banner':
+      case 'show_reaction': {
         if (state.boundTabId === null || state.boundFrameId === null) {
           sendResponse({ ok: false, error: 'No bound video frame.' });
           return;

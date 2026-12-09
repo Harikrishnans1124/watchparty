@@ -46,6 +46,8 @@
   let autoplayBanner = null;
   let bufferingBanner = null;
   let bufferingBannerText = '';
+  let reactionHost = null;
+  let reactionLayer = null;
   let waitingActive = false;
   let localBuffering = false;
   let bufferingDebounceTimer = null;
@@ -172,6 +174,136 @@
     if (bufferingBanner.parentNode !== mountTarget) {
       mountTarget.appendChild(bufferingBanner);
     }
+  }
+
+  function removeReactionOverlay() {
+    if (reactionHost) {
+      reactionHost.remove();
+      reactionHost = null;
+      reactionLayer = null;
+    }
+  }
+
+  function ensureReactionOverlay() {
+    const mountTarget = getOverlayMountTarget();
+    if (!mountTarget) return null;
+
+    if (!reactionHost) {
+      const host = document.createElement('div');
+      host.setAttribute('data-watch-party-overlay', 'true');
+      host.style.cssText = [
+        'position: fixed',
+        'inset: 0',
+        'pointer-events: none',
+        'z-index: 2147483647',
+        'overflow: hidden',
+      ].join(';');
+
+      const root = typeof host.attachShadow === 'function' ? host.attachShadow({ mode: 'open' }) : host;
+      const style = document.createElement('style');
+      style.textContent = `
+        @keyframes wp-float-up {
+          0% {
+            opacity: 0;
+            transform: translateY(16px) scale(0.7);
+          }
+          15% {
+            opacity: 1;
+            transform: translateY(-20px) scale(1.1);
+          }
+          80% {
+            opacity: 0.95;
+            transform: translateY(-210px) scale(1);
+          }
+          100% {
+            opacity: 0;
+            transform: translateY(-280px) scale(0.92);
+          }
+        }
+        .wp-layer {
+          position: relative;
+          width: 100%;
+          height: 100%;
+          pointer-events: none;
+        }
+        .wp-reaction {
+          position: absolute;
+          bottom: 54px;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 2px;
+          animation: wp-float-up 2.3s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+          will-change: transform, opacity;
+          user-select: none;
+        }
+        .wp-emoji {
+          font-size: 36px;
+          line-height: 1;
+          filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.55));
+        }
+        .wp-sender {
+          padding: 2px 7px;
+          border-radius: 999px;
+          background: rgba(15, 17, 23, 0.78);
+          border: 1px solid rgba(255, 255, 255, 0.16);
+          color: #f8fafc;
+          font: 600 11px/1.2 system-ui, sans-serif;
+          white-space: nowrap;
+        }
+      `;
+      const layer = document.createElement('div');
+      layer.className = 'wp-layer';
+
+      root.appendChild(style);
+      root.appendChild(layer);
+      reactionHost = host;
+      reactionLayer = layer;
+    }
+
+    if (reactionHost.parentNode !== mountTarget) {
+      mountTarget.appendChild(reactionHost);
+    }
+    return reactionLayer;
+  }
+
+  function showFloatingReaction(emoji, sender) {
+    if (!emoji || destroyed) return;
+    const layer = ensureReactionOverlay();
+    if (!layer) return;
+
+    while (layer.childElementCount >= 25) {
+      layer.removeChild(layer.firstElementChild);
+    }
+
+    const item = document.createElement('div');
+    item.className = 'wp-reaction';
+    const rightPct = 6 + Math.round(Math.random() * 22);
+    item.style.right = `${rightPct}%`;
+
+    const emojiEl = document.createElement('span');
+    emojiEl.className = 'wp-emoji';
+    emojiEl.textContent = emoji;
+    item.appendChild(emojiEl);
+
+    if (sender) {
+      const senderEl = document.createElement('span');
+      senderEl.className = 'wp-sender';
+      senderEl.textContent = sender;
+      item.appendChild(senderEl);
+    }
+
+    let removed = false;
+    const removeNode = () => {
+      if (removed) return;
+      removed = true;
+      item.remove();
+    };
+    item.addEventListener('animationend', removeNode);
+    setTimeout(removeNode, 2600);
+
+    layer.appendChild(item);
+    log('Displayed floating reaction:', { emoji, sender });
   }
 
   function clearLocalBuffering(emitStop = true) {
@@ -717,14 +849,15 @@
   }, SYNC_TICK_INTERVAL_MS);
 
   function onFullscreenChange() {
+    const mountTarget = getOverlayMountTarget();
     if (bufferingBannerText) {
       showBufferingBanner(bufferingBannerText);
     }
-    if (autoplayBanner) {
-      const mountTarget = getOverlayMountTarget();
-      if (mountTarget && autoplayBanner.parentNode !== mountTarget) {
-        mountTarget.appendChild(autoplayBanner);
-      }
+    if (autoplayBanner && mountTarget && autoplayBanner.parentNode !== mountTarget) {
+      mountTarget.appendChild(autoplayBanner);
+    }
+    if (reactionHost && mountTarget && reactionHost.parentNode !== mountTarget) {
+      mountTarget.appendChild(reactionHost);
     }
   }
   document.addEventListener('fullscreenchange', onFullscreenChange);
@@ -771,6 +904,11 @@
           sendResponse({ ok: true });
           return false;
 
+        case 'show_reaction':
+          showFloatingReaction(msg.emoji, msg.sender || '');
+          sendResponse({ ok: true });
+          return false;
+
         default:
           return false;
       }
@@ -798,6 +936,7 @@
     detachVideoListeners();
     removeAutoplayBanner();
     removeBufferingBanner();
+    removeReactionOverlay();
     document.removeEventListener('fullscreenchange', onFullscreenChange);
     window.removeEventListener('yt-navigate-finish', onYtNavigate);
     if (isContextValid()) {

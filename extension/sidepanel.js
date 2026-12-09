@@ -39,6 +39,17 @@ const btnJoinEpisode = document.getElementById('btnJoinEpisode');
 const btnDismissEpisode = document.getElementById('btnDismissEpisode');
 const btnSyncEpisode = document.getElementById('btnSyncEpisode');
 const btnResyncNow = document.getElementById('btnResyncNow');
+const callStatusBadge = document.getElementById('callStatusBadge');
+const callInfoText = document.getElementById('callInfoText');
+const btnStartCall = document.getElementById('btnStartCall');
+const btnToggleMic = document.getElementById('btnToggleMic');
+const btnToggleCam = document.getElementById('btnToggleCam');
+const btnStopCall = document.getElementById('btnStopCall');
+const btnPopOutCams = document.getElementById('btnPopOutCams');
+const btnViewCams = document.getElementById('btnViewCams');
+const partnerVolumeSlider = document.getElementById('partnerVolumeSlider');
+const partnerVolumeVal = document.getElementById('partnerVolumeVal');
+const reactionButtons = document.querySelectorAll('.reaction-btn');
 const chatFeed = document.getElementById('chatFeed');
 const chatForm = document.getElementById('chatForm');
 const chatInput = document.getElementById('chatInput');
@@ -56,6 +67,22 @@ let currentUiState = {
   partnerBuffering: false,
   partnerBufferingName: null,
   pendingEpisode: null,
+  call: {
+    callStatus: 'idle',
+    callError: '',
+    mediaPermission: 'unknown',
+    micMuted: false,
+    camEnabled: false,
+    hasAudioTrack: false,
+    hasVideoTrack: false,
+    localMediaActive: false,
+    partnerHasVideo: false,
+    partnerHasAudio: false,
+    remoteAudioBlocked: false,
+    partnerVolume: 1,
+    pipOpen: false,
+    pipMode: 'none',
+  },
   messages: [],
 };
 
@@ -177,6 +204,84 @@ function renderEpisodeBanner(episode) {
   episodeBanner.classList.remove('hidden');
 }
 
+function renderCallCard(callState) {
+  const call = callState || {};
+  const status = call.callStatus || 'idle';
+
+  let label = 'Idle';
+  let badgeClass = 'badge';
+  switch (status) {
+    case 'requesting_media':
+      label = 'Starting…';
+      badgeClass = 'badge warn';
+      break;
+    case 'waiting_partner':
+      label = 'Waiting';
+      badgeClass = 'badge';
+      break;
+    case 'connecting':
+      label = 'Connecting…';
+      badgeClass = 'badge warn';
+      break;
+    case 'connected':
+      label = 'Live';
+      badgeClass = 'badge live';
+      break;
+    case 'reconnecting':
+      label = 'Reconnecting call…';
+      badgeClass = 'badge warn';
+      break;
+    case 'failed':
+      label = 'Call failed';
+      badgeClass = 'badge err';
+      break;
+    default:
+      if (call.mediaPermission === 'denied') {
+        label = 'No Cam/Mic';
+      }
+      break;
+  }
+  callStatusBadge.textContent = label;
+  callStatusBadge.className = badgeClass;
+
+  let info = call.callError || '';
+  if (!info && call.remoteAudioBlocked) {
+    info = 'Partner audio paused by browser — click View Cams → Unmute Partner.';
+  } else if (!info && status === 'connected' && !call.localMediaActive && (call.partnerHasVideo || call.partnerHasAudio)) {
+    info = 'Receiving partner stream. Click Join Call to share your cam/mic.';
+  }
+  if (info) {
+    callInfoText.textContent = info;
+    callInfoText.classList.remove('hidden');
+  } else {
+    callInfoText.textContent = '';
+    callInfoText.classList.add('hidden');
+  }
+
+  const showRetry = status === 'failed';
+  const showJoin = !call.localMediaActive || showRetry;
+  btnStartCall.classList.toggle('hidden', !showJoin);
+  btnStartCall.disabled = status === 'requesting_media';
+  btnStartCall.textContent = showRetry ? 'Retry Call' : 'Join Call';
+
+  btnToggleMic.classList.toggle('hidden', !call.hasAudioTrack);
+  btnToggleMic.textContent = call.micMuted ? 'Unmute' : 'Mute Mic';
+  btnToggleMic.classList.toggle('muted', Boolean(call.micMuted));
+
+  btnToggleCam.textContent = call.camEnabled && call.hasVideoTrack ? 'Cam Off' : 'Cam On';
+  btnToggleCam.classList.toggle('muted', Boolean(call.localMediaActive && !(call.camEnabled && call.hasVideoTrack)));
+
+  btnStopCall.classList.toggle('hidden', !call.localMediaActive);
+  btnPopOutCams.textContent = call.pipOpen ? 'Close Pop Out' : 'Pop Out Cams';
+  btnPopOutCams.classList.toggle('muted', Boolean(call.pipOpen));
+
+  const volPct = Math.round((typeof call.partnerVolume === 'number' ? call.partnerVolume : 1) * 100);
+  if (document.activeElement !== partnerVolumeSlider) {
+    partnerVolumeSlider.value = String(volPct);
+  }
+  partnerVolumeVal.textContent = `${volPct}%`;
+}
+
 function renderState(next) {
   currentUiState = { ...currentUiState, ...next };
 
@@ -201,6 +306,7 @@ function renderState(next) {
       : 'Waiting for partner to join…';
     renderBufferingBanner(currentUiState);
     renderEpisodeBanner(currentUiState.pendingEpisode);
+    renderCallCard(currentUiState.call);
     renderMessages(currentUiState.messages);
   } else {
     roomView.classList.add('hidden');
@@ -411,6 +517,77 @@ btnDismissEpisode.addEventListener('click', async () => {
   } else {
     renderEpisodeBanner(null);
   }
+});
+
+btnStartCall.addEventListener('click', async () => {
+  showError('');
+  const isRetry = currentUiState.call?.callStatus === 'failed';
+  const msgType = isRetry ? 'retry_call' : 'start_call_media';
+  btnStartCall.disabled = true;
+  try {
+    const resp = await chrome.runtime.sendMessage({ target: 'call', type: msgType }).catch(() => null);
+    if (resp?.state) {
+      renderState(resp.state);
+    } else if (resp && !resp.ok) {
+      showError(resp.error || 'Could not start call.');
+    }
+  } finally {
+    btnStartCall.disabled = false;
+  }
+});
+
+btnToggleMic.addEventListener('click', async () => {
+  const resp = await chrome.runtime.sendMessage({ target: 'call', type: 'toggle_mic' }).catch(() => null);
+  if (resp?.state) renderState(resp.state);
+});
+
+btnToggleCam.addEventListener('click', async () => {
+  const resp = await chrome.runtime.sendMessage({ target: 'call', type: 'toggle_cam' }).catch(() => null);
+  if (resp?.state) renderState(resp.state);
+});
+
+btnStopCall.addEventListener('click', async () => {
+  const resp = await chrome.runtime.sendMessage({ target: 'call', type: 'stop_call_media' }).catch(() => null);
+  if (resp?.state) renderState(resp.state);
+});
+
+btnViewCams.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ target: 'background', type: 'open_call_tab' }).catch(() => null);
+});
+
+btnPopOutCams.addEventListener('click', async () => {
+  if (currentUiState.call?.pipOpen) {
+    const resp = await chrome.runtime.sendMessage({ target: 'call', type: 'close_pip' }).catch(() => null);
+    if (resp?.state) renderState(resp.state);
+    return;
+  }
+  await chrome.runtime.sendMessage({ target: 'background', type: 'open_call_tab' }).catch(() => null);
+  await chrome.runtime.sendMessage({ target: 'call', type: 'highlight_popout' }).catch(() => null);
+});
+
+for (const btn of reactionButtons) {
+  btn.addEventListener('click', async () => {
+    const emoji = btn.getAttribute('data-emoji');
+    if (!emoji) return;
+    const resp = await chrome.runtime.sendMessage({
+      target: 'call',
+      type: 'send_reaction',
+      emoji,
+    }).catch(() => null);
+    if (resp && !resp.ok) {
+      showError(resp.error || 'Could not send reaction.');
+    }
+  });
+}
+
+partnerVolumeSlider.addEventListener('input', () => {
+  const pct = Number(partnerVolumeSlider.value);
+  partnerVolumeVal.textContent = `${pct}%`;
+  chrome.runtime.sendMessage({
+    target: 'call',
+    type: 'set_partner_volume',
+    volume: pct / 100,
+  }).catch(() => {});
 });
 
 chatForm.addEventListener('submit', async (e) => {

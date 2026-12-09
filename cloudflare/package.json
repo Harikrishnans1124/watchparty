@@ -1,0 +1,13 @@
+{
+  "name": "watch-party-cloudflare-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cloudflare Workers + Durable Objects WebSocket relay for Watch Party (no credit card required).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

@@ -7,8 +7,8 @@
   <style>
     * { box-sizing: border-box; }
     body {
-      margin: 28px auto;
-      max-width: 540px;
+      margin: 24px auto;
+      max-width: 720px;
       padding: 0 16px;
       font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
       background: #0f1117;
@@ -22,8 +22,136 @@
       font-weight: 700;
     }
     .subtitle {
-      margin: 0 0 16px;
+      margin: 0 0 14px;
       color: #94a3b8;
+    }
+    .cams-dock {
+      margin-bottom: 12px;
+    }
+    .cams-dock-placeholder {
+      padding: 24px 16px;
+      border-radius: 10px;
+      border: 1px dashed #303a4f;
+      background: #121620;
+      color: #94a3b8;
+      text-align: center;
+      font-size: 12px;
+    }
+    .cams-grid {
+      display: grid;
+      grid-template-columns: 1fr 220px;
+      gap: 10px;
+    }
+    @media (max-width: 600px) {
+      .cams-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .cam-tile {
+      position: relative;
+      background: #090b10;
+      border: 1px solid #262d3b;
+      border-radius: 10px;
+      overflow: hidden;
+      aspect-ratio: 4 / 3;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .cam-tile video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      background: #000;
+    }
+    #localVideo {
+      transform: scaleX(-1);
+    }
+    .cam-badge {
+      position: absolute;
+      left: 8px;
+      bottom: 8px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(15, 17, 23, 0.8);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      font-size: 11px;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+    .cam-empty {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+      text-align: center;
+      color: #64748b;
+      font-size: 12px;
+      pointer-events: none;
+    }
+    .hidden {
+      display: none !important;
+    }
+    .call-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      background: #171b24;
+      border: 1px solid #262d3b;
+      border-radius: 10px;
+    }
+    .btn {
+      padding: 6px 11px;
+      border-radius: 7px;
+      border: 1px solid #303a4f;
+      background: #1f2634;
+      color: #eef2f7;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn.primary {
+      background: #2563eb;
+      border-color: #2563eb;
+      color: #fff;
+    }
+    .btn.danger {
+      background: #7f1d1d;
+      border-color: #991b1b;
+      color: #fee2e2;
+    }
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .btn.pulse {
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.55);
+      border-color: #60a5fa;
+    }
+    .pip-hint {
+      margin-bottom: 12px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: rgba(37, 99, 235, 0.16);
+      border: 1px solid rgba(59, 130, 246, 0.45);
+      color: #bfdbfe;
+      font-size: 12px;
+    }
+    .vol-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+      color: #94a3b8;
+      font-size: 12px;
+    }
+    .vol-wrap input[type="range"] {
+      width: 96px;
     }
     .card {
       background: #171b24;
@@ -61,12 +189,52 @@
 <body>
   <h1>Watch Party Session Owner</h1>
   <p class="subtitle">
-    Keep this pinned tab open while watching. It maintains the WebSocket sync connection even when your video enters fullscreen. Use the Watch Party Side Panel for controls and chat.
+    Keep this pinned tab open while watching. It maintains the WebSocket sync connection and peer-to-peer WebRTC call even when your video enters fullscreen.
   </p>
+
+  <div id="camsDock" class="cams-dock">
+    <div id="camsDockPlaceholder" class="cams-dock-placeholder hidden">
+      Webcams are popped out in the floating window. Close it or click "Close Pop Out" to dock them back here.
+    </div>
+    <div id="camsGrid" class="cams-grid">
+      <div class="cam-tile remote-tile">
+        <video id="remoteVideo" autoplay playsinline></video>
+        <div id="remoteEmpty" class="cam-empty">Partner camera not active</div>
+        <div id="remoteLabel" class="cam-badge">Partner</div>
+      </div>
+      <div class="cam-tile local-tile">
+        <video id="localVideo" autoplay muted playsinline></video>
+        <div id="localEmpty" class="cam-empty">Your camera off</div>
+        <div class="cam-badge">You</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="call-controls">
+    <button id="btnCallJoin" class="btn primary">Start Cam &amp; Mic</button>
+    <button id="btnCallMic" class="btn" disabled>Mute Mic</button>
+    <button id="btnCallCam" class="btn" disabled>Cam Off</button>
+    <button id="btnCallStop" class="btn danger" disabled>Stop Media</button>
+    <button id="btnPopOutCams" class="btn primary">Pop Out Cams</button>
+    <button id="btnVideoPip" class="btn" title="Fallback Picture-in-Picture for partner video">Video PiP</button>
+    <button id="btnUnmuteRemote" class="btn primary hidden">Unmute Partner</button>
+    <label class="vol-wrap">
+      <span>Partner Vol</span>
+      <input id="callVolumeSlider" type="range" min="0" max="100" value="100" />
+      <span id="callVolumePct">100%</span>
+    </label>
+  </div>
+
+  <div id="pipHint" class="pip-hint hidden">
+    Click <strong>Pop Out Cams</strong> above to float your webcams on top of fullscreen video (or click <strong>Video PiP</strong> as fallback).
+  </div>
 
   <div class="card">
     <span class="label">Connection:</span>
     <span id="statusVal" class="val">disconnected</span>
+
+    <span class="label">Call Status:</span>
+    <span id="callVal" class="val">idle</span>
 
     <span class="label">Server URL:</span>
     <span id="serverVal" class="val">-</span>

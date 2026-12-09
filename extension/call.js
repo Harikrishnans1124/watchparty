@@ -8,12 +8,31 @@ const WAKING_THRESHOLD_MS = 4000;
 const MAX_CHAT_HISTORY = 200;
 
 const statusVal = document.getElementById('statusVal');
+const callVal = document.getElementById('callVal');
 const serverVal = document.getElementById('serverVal');
 const roomVal = document.getElementById('roomVal');
 const partnerVal = document.getElementById('partnerVal');
 const latencyVal = document.getElementById('latencyVal');
 const boundVal = document.getElementById('boundVal');
 const logBox = document.getElementById('log');
+const remoteVideo = document.getElementById('remoteVideo');
+const localVideo = document.getElementById('localVideo');
+const camsDock = document.getElementById('camsDock');
+const camsDockPlaceholder = document.getElementById('camsDockPlaceholder');
+const camsGrid = document.getElementById('camsGrid');
+const remoteEmpty = document.getElementById('remoteEmpty');
+const localEmpty = document.getElementById('localEmpty');
+const remoteLabel = document.getElementById('remoteLabel');
+const btnCallJoin = document.getElementById('btnCallJoin');
+const btnCallMic = document.getElementById('btnCallMic');
+const btnCallCam = document.getElementById('btnCallCam');
+const btnCallStop = document.getElementById('btnCallStop');
+const btnPopOutCams = document.getElementById('btnPopOutCams');
+const btnVideoPip = document.getElementById('btnVideoPip');
+const pipHint = document.getElementById('pipHint');
+const btnUnmuteRemote = document.getElementById('btnUnmuteRemote');
+const callVolumeSlider = document.getElementById('callVolumeSlider');
+const callVolumePct = document.getElementById('callVolumePct');
 
 function getOrCreateClientId() {
   try {
@@ -41,12 +60,55 @@ let pingTimer = null;
 
 let roomCode = null;
 let peerId = null;
+let isHost = false;
 let myName = 'You';
 let partnerName = null;
 let partnerOnline = false;
 let lastError = '';
 let pendingCommand = null; // { kind: 'create' | 'join', name, code, url }
 let pendingReply = null;
+
+const DEFAULT_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+const VIDEO_CONSTRAINTS = {
+  width: { ideal: 320, max: 320 },
+  height: { ideal: 240, max: 240 },
+  frameRate: { ideal: 15, max: 15 },
+};
+const AUDIO_CONSTRAINTS = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+};
+const MAX_VIDEO_BITRATE_BPS = 200_000;
+const ICE_DISCONNECT_GRACE_MS = 10_000;
+
+let iceServers = DEFAULT_ICE_SERVERS;
+let pc = null;
+let localStream = null;
+let remoteStream = null;
+let makingOffer = false;
+let ignoreOffer = false;
+let isSettingRemoteAnswerPending = false;
+let pendingIceCandidates = [];
+let disconnectGraceTimer = null;
+let guestOfferFallbackTimer = null;
+let iceRestartAttempts = 0;
+
+let callStatus = 'idle'; // idle | requesting_media | waiting_partner | connecting | connected | reconnecting | failed
+let callError = '';
+let mediaPermission = 'unknown'; // unknown | prompt | granted | denied
+let micMuted = false;
+let camEnabled = false;
+let hasAudioTrack = false;
+let hasVideoTrack = false;
+let partnerHasVideo = false;
+let partnerHasAudio = false;
+let remoteAudioBlocked = false;
+let partnerVolume = 1;
+let pipWindow = null;
+let pipRefs = null;
+let pipMode = 'none'; // 'none' | 'doc' | 'video'
+let highlightPopoutTimer = null;
 
 let lastSeq = 0;
 let inFlightUpdates = 0;
@@ -146,12 +208,32 @@ function setVideoBufferingBanner(text) {
   });
 }
 
+function getCallUiSnapshot() {
+  return {
+    callStatus,
+    callError,
+    mediaPermission,
+    micMuted,
+    camEnabled,
+    hasAudioTrack,
+    hasVideoTrack,
+    localMediaActive: hasAudioTrack || hasVideoTrack,
+    partnerHasVideo,
+    partnerHasAudio,
+    remoteAudioBlocked,
+    partnerVolume,
+    pipOpen: pipMode !== 'none',
+    pipMode,
+  };
+}
+
 function getUiState() {
   return {
     connectionState,
     serverUrl,
     roomCode,
     peerId,
+    isHost,
     myName,
     partnerName,
     partnerOnline,
@@ -162,12 +244,16 @@ function getUiState() {
     partnerBuffering,
     partnerBufferingName,
     pendingEpisode,
+    call: getCallUiSnapshot(),
     messages,
   };
 }
 
 function renderDashboard() {
   statusVal.textContent = connectionState;
+  if (callVal) {
+    callVal.textContent = callError ? `${callStatus} (${callError})` : callStatus;
+  }
   serverVal.textContent = serverUrl;
   roomVal.textContent = roomCode || '-';
   partnerVal.textContent = partnerName
@@ -178,6 +264,58 @@ function renderDashboard() {
     bindingInfo.tabId !== null
       ? `${bindingInfo.title || `Tab ${bindingInfo.tabId}`} (frame=${bindingInfo.frameId ?? 'pending'})`
       : 'none';
+
+  if (remoteLabel) {
+    remoteLabel.textContent = partnerName || 'Partner';
+  }
+  if (remoteEmpty) {
+    remoteEmpty.classList.toggle('hidden', partnerHasVideo);
+    remoteEmpty.textContent = partnerOnline
+      ? partnerHasAudio
+        ? `${partnerName || 'Partner'} camera is off`
+        : 'Waiting for partner camera…'
+      : 'Partner not connected';
+  }
+  if (localEmpty) {
+    localEmpty.classList.toggle('hidden', camEnabled && hasVideoTrack);
+    localEmpty.textContent =
+      mediaPermission === 'denied'
+        ? 'Permission denied'
+        : hasAudioTrack
+          ? 'Camera off (mic active)'
+          : 'Your camera off';
+  }
+  if (btnCallJoin) {
+    btnCallJoin.disabled = !roomCode || callStatus === 'requesting_media' || (hasAudioTrack && camEnabled);
+    btnCallJoin.textContent = hasAudioTrack || hasVideoTrack ? 'Cam & Mic Active' : 'Start Cam & Mic';
+  }
+  if (btnCallMic) {
+    btnCallMic.disabled = !hasAudioTrack;
+    btnCallMic.textContent = micMuted ? 'Unmute Mic' : 'Mute Mic';
+  }
+  if (btnCallCam) {
+    btnCallCam.disabled = !roomCode;
+    btnCallCam.textContent = camEnabled && hasVideoTrack ? 'Cam Off' : 'Cam On';
+  }
+  if (btnCallStop) {
+    btnCallStop.disabled = !(hasAudioTrack || hasVideoTrack);
+  }
+  if (btnUnmuteRemote) {
+    btnUnmuteRemote.classList.toggle('hidden', !remoteAudioBlocked);
+  }
+  if (btnPopOutCams) {
+    btnPopOutCams.textContent = pipMode === 'doc' ? 'Close Pop Out' : 'Pop Out Cams';
+  }
+  if (btnVideoPip) {
+    btnVideoPip.textContent = pipMode === 'video' ? 'Close Video PiP' : 'Video PiP';
+  }
+  if (callVolumeSlider && document.activeElement !== callVolumeSlider) {
+    callVolumeSlider.value = String(Math.round(partnerVolume * 100));
+  }
+  if (callVolumePct) {
+    callVolumePct.textContent = `${Math.round(partnerVolume * 100)}%`;
+  }
+  syncPipWindow();
 }
 
 function broadcastUiState() {
@@ -282,6 +420,8 @@ function handleServerMessage(msg) {
       pendingCommand = null;
       roomCode = msg.code;
       peerId = msg.peerId;
+      isHost = msg.isHost !== undefined ? Boolean(msg.isHost) : true;
+      iceServers = Array.isArray(msg.iceServers) && msg.iceServers.length > 0 ? msg.iceServers : DEFAULT_ICE_SERVERS;
       partnerName = null;
       partnerOnline = false;
       lastSeq = 0;
@@ -290,8 +430,12 @@ function handleServerMessage(msg) {
       messages = [];
       resetRoomSyncState();
       setVideoBufferingBanner('');
+      closePeerConnection();
+      callError = '';
+      callStatus = 'waiting_partner';
       addSystemNotice(`Room ${roomCode} created. Share the code to invite your partner.`);
-      log('Room created:', { roomCode, peerId });
+      log('Room created:', { roomCode, peerId, iceServersCount: iceServers.length });
+      maybeAutoStartCallMedia();
       resolvePendingReply({ ok: true, state: getUiState() });
       break;
     }
@@ -301,6 +445,10 @@ function handleServerMessage(msg) {
       roomCode = msg.code || pendingCommand?.code || roomCode;
       pendingCommand = null;
       peerId = msg.peerId;
+      isHost = Boolean(msg.isHost);
+      if (Array.isArray(msg.iceServers) && msg.iceServers.length > 0) {
+        iceServers = msg.iceServers;
+      }
       partnerName = msg.partnerName || null;
       partnerOnline = Boolean(msg.partnerName);
       lastError = '';
@@ -311,6 +459,9 @@ function handleServerMessage(msg) {
         lastSeq = 0;
         resetRoomSyncState();
         setVideoBufferingBanner('');
+        closePeerConnection();
+        callError = '';
+        callStatus = partnerOnline ? 'connecting' : 'waiting_partner';
         if (isHttpUrl(msg.snapshot?.url) && msg.snapshot.url !== bindingInfo?.url) {
           pendingEpisode = {
             url: msg.snapshot.url,
@@ -325,13 +476,21 @@ function handleServerMessage(msg) {
         );
       } else {
         addSystemNotice('Reconnected to room.');
+        if (partnerOnline && pc && (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected')) {
+          attemptIceRestart();
+        }
       }
 
       if (msg.snapshot) {
         applyIncomingSnapshot(msg.snapshot);
       }
 
-      log('Room joined:', { roomCode, peerId, partnerName });
+      maybeAutoStartCallMedia();
+      if (partnerOnline && !pc) {
+        scheduleGuestOfferFallback();
+      }
+
+      log('Room joined:', { roomCode, peerId, partnerName, isHost });
       resolvePendingReply({ ok: true, state: getUiState() });
       break;
     }
@@ -339,8 +498,14 @@ function handleServerMessage(msg) {
     case 'peer_joined': {
       partnerName = msg.name || 'Partner';
       partnerOnline = true;
+      if (msg.isHost !== undefined) {
+        isHost = Boolean(msg.isHost);
+      }
       addSystemNotice(`${partnerName} joined the room.`);
-      log('Partner joined:', partnerName);
+      log('Partner joined:', { partnerName, isHost });
+      clearTimeout(guestOfferFallbackTimer);
+      closePeerConnection();
+      startCallPeerConnection(isHost);
       break;
     }
 
@@ -353,8 +518,18 @@ function handleServerMessage(msg) {
         pausedForPartnerBuffering = false;
         setVideoBufferingBanner('');
       }
+      closePeerConnection();
+      callError = '';
+      callStatus = localStream ? 'waiting_partner' : 'idle';
       addSystemNotice(`${leftName} left the room.`);
       log('Partner left:', leftName);
+      break;
+    }
+
+    case 'rtc_offer':
+    case 'rtc_answer':
+    case 'rtc_ice': {
+      handleRtcSignalMessage(msg);
       break;
     }
 
@@ -527,6 +702,17 @@ function handleServerMessage(msg) {
         text: msg.text,
       });
       broadcastUiState();
+      break;
+    }
+
+    case 'reaction': {
+      if (msg.from === peerId) return;
+      forwardToBoundContent({
+        type: 'show_reaction',
+        emoji: msg.emoji,
+        sender: msg.name || partnerName || 'Partner',
+      });
+      log('Received reaction:', { emoji: msg.emoji, from: msg.name });
       break;
     }
 
@@ -762,6 +948,7 @@ function leaveRoom() {
   clearTimers();
   resolveManualResync({ ok: false, error: 'Left room.' });
   setVideoBufferingBanner('');
+  stopCallCompletely();
   if (ws && ws.readyState === WebSocket.OPEN) {
     sendWs({ type: 'leave' });
   }
@@ -775,6 +962,7 @@ function leaveRoom() {
   }
   roomCode = null;
   peerId = null;
+  isHost = false;
   partnerName = null;
   partnerOnline = false;
   lastSeq = 0;
@@ -787,6 +975,1030 @@ function leaveRoom() {
   lastError = '';
   messages = [];
   broadcastUiState();
+}
+
+async function queryPermissionState(name) {
+  try {
+    if (!navigator.permissions?.query) return 'prompt';
+    const status = await navigator.permissions.query({ name });
+    return status.state;
+  } catch {
+    return 'prompt';
+  }
+}
+
+async function refreshMediaPermissionState() {
+  const [camPerm, micPerm] = await Promise.all([
+    queryPermissionState('camera'),
+    queryPermissionState('microphone'),
+  ]);
+  if (camPerm === 'granted' || micPerm === 'granted') {
+    mediaPermission = 'granted';
+  } else if (camPerm === 'denied' && micPerm === 'denied') {
+    mediaPermission = 'denied';
+  } else {
+    mediaPermission = 'prompt';
+  }
+  return { camPerm, micPerm };
+}
+
+function attachLocalVideoPreview() {
+  if (!localVideo) return;
+  const videoTracks = localStream ? localStream.getVideoTracks().filter((t) => t.readyState === 'live') : [];
+  hasVideoTrack = videoTracks.length > 0;
+  const audioTracks = localStream ? localStream.getAudioTracks().filter((t) => t.readyState === 'live') : [];
+  hasAudioTrack = audioTracks.length > 0;
+  const currentTrackId = localVideo.srcObject?.getVideoTracks?.()[0]?.id || null;
+  if (hasVideoTrack) {
+    const trackChanged = currentTrackId !== videoTracks[0].id;
+    if (trackChanged) {
+      localVideo.srcObject = new MediaStream(videoTracks);
+    }
+    if (trackChanged || localVideo.paused) {
+      localVideo.play().catch((err) => log('localVideo play warning:', err?.message));
+    }
+  } else if (localVideo.srcObject) {
+    localVideo.srcObject = null;
+  }
+}
+
+function attachRemoteVideo() {
+  if (!remoteVideo) return;
+  const tracks = remoteStream ? remoteStream.getTracks().filter((t) => t.readyState === 'live') : [];
+  partnerHasVideo = tracks.some((t) => t.kind === 'video' && !t.muted);
+  partnerHasAudio = tracks.some((t) => t.kind === 'audio' && !t.muted);
+  if (tracks.length > 0) {
+    const streamChanged = remoteVideo.srcObject !== remoteStream;
+    if (streamChanged) {
+      remoteVideo.srcObject = remoteStream;
+    }
+    remoteVideo.volume = partnerVolume;
+    if (streamChanged || remoteVideo.paused) {
+      remoteVideo.muted = false;
+      remoteVideo.play()
+        .then(() => {
+          remoteAudioBlocked = false;
+          broadcastUiState();
+        })
+        .catch((err) => {
+          log('remoteVideo unmuted play blocked:', err?.name, err?.message);
+          remoteAudioBlocked = partnerHasAudio;
+          remoteVideo.muted = true;
+          remoteVideo.play().catch(() => {});
+          broadcastUiState();
+        });
+      return;
+    }
+  } else if (remoteVideo.srcObject) {
+    remoteVideo.srcObject = null;
+    remoteAudioBlocked = false;
+  }
+  broadcastUiState();
+}
+
+function unmuteRemoteAudio() {
+  if (!remoteVideo) return;
+  remoteVideo.muted = false;
+  remoteVideo.volume = partnerVolume;
+  remoteVideo.play()
+    .then(() => {
+      remoteAudioBlocked = false;
+      broadcastUiState();
+    })
+    .catch((err) => {
+      log('Manual remote unmute failed:', err?.message);
+    });
+}
+
+function setPartnerVolume(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return;
+  partnerVolume = Math.min(1, Math.max(0, num));
+  if (remoteVideo) {
+    remoteVideo.volume = partnerVolume;
+    if (partnerVolume > 0 && remoteVideo.muted && !remoteAudioBlocked) {
+      remoteVideo.muted = false;
+    }
+  }
+  chrome.storage.local.set({ partnerVolume }).catch(() => {});
+  broadcastUiState();
+}
+
+async function applyVideoBitrateCap(sender) {
+  if (!sender || typeof sender.getParameters !== 'function') return;
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) {
+      params.encodings = [{}];
+    }
+    params.encodings[0].maxBitrate = MAX_VIDEO_BITRATE_BPS;
+    params.encodings[0].maxFramerate = 15;
+    await sender.setParameters(params);
+    log('Applied video sender cap (200 kbps, 15 fps).');
+  } catch (err) {
+    log('Video setParameters skipped:', err?.message);
+  }
+}
+
+async function acquireUserMedia({ wantVideo = true, wantAudio = true } = {}) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Media capture is unavailable in this browser context.');
+  }
+
+  const videoConstraint = wantVideo ? VIDEO_CONSTRAINTS : false;
+  const audioConstraint = wantAudio ? AUDIO_CONSTRAINTS : false;
+
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: videoConstraint,
+      audio: audioConstraint,
+    });
+  } catch (err) {
+    if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      throw err;
+    }
+    if (wantVideo && wantAudio) {
+      log('Combined getUserMedia failed, trying audio-only fallback:', err.name);
+      try {
+        return await navigator.mediaDevices.getUserMedia({ video: false, audio: AUDIO_CONSTRAINTS });
+      } catch (audioErr) {
+        if (audioErr.name === 'NotAllowedError' || audioErr.name === 'PermissionDeniedError') {
+          throw audioErr;
+        }
+        log('Audio-only fallback failed, trying video-only fallback:', audioErr.name);
+        return navigator.mediaDevices.getUserMedia({ video: VIDEO_CONSTRAINTS, audio: false });
+      }
+    }
+    throw err;
+  }
+}
+
+function stopLocalTracks(kinds = ['audio', 'video']) {
+  if (!localStream) return;
+  for (const track of localStream.getTracks()) {
+    if (kinds.includes(track.kind)) {
+      track.stop();
+      localStream.removeTrack(track);
+    }
+  }
+  if (localStream.getTracks().length === 0) {
+    localStream = null;
+  }
+  if (kinds.includes('video')) {
+    camEnabled = false;
+  }
+  if (kinds.includes('audio')) {
+    micMuted = false;
+  }
+  attachLocalVideoPreview();
+}
+
+async function syncLocalTracksToPeerConnection() {
+  if (!pc) return;
+  const audioTrack = localStream?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+  const videoTrack = localStream?.getVideoTracks().find((t) => t.readyState === 'live') || null;
+
+  for (const transceiver of pc.getTransceivers()) {
+    const kind = transceiver.receiver?.track?.kind || transceiver.sender?.track?.kind;
+    if (kind === 'audio') {
+      if (audioTrack) {
+        audioTrack.enabled = !micMuted;
+        if (transceiver.sender.track !== audioTrack) {
+          await transceiver.sender.replaceTrack(audioTrack);
+        }
+        if (transceiver.direction !== 'sendrecv') {
+          transceiver.direction = 'sendrecv';
+        }
+      } else {
+        if (transceiver.sender.track !== null) {
+          await transceiver.sender.replaceTrack(null);
+        }
+      }
+    } else if (kind === 'video') {
+      if (videoTrack && camEnabled) {
+        if (transceiver.sender.track !== videoTrack) {
+          await transceiver.sender.replaceTrack(videoTrack);
+        }
+        if (transceiver.direction !== 'sendrecv') {
+          transceiver.direction = 'sendrecv';
+        }
+        await applyVideoBitrateCap(transceiver.sender);
+      } else {
+        if (transceiver.sender.track !== null) {
+          await transceiver.sender.replaceTrack(null);
+        }
+      }
+    }
+  }
+}
+
+function closePeerConnection() {
+  clearTimeout(disconnectGraceTimer);
+  clearTimeout(guestOfferFallbackTimer);
+  disconnectGraceTimer = null;
+  guestOfferFallbackTimer = null;
+  makingOffer = false;
+  ignoreOffer = false;
+  isSettingRemoteAnswerPending = false;
+  pendingIceCandidates = [];
+  iceRestartAttempts = 0;
+
+  if (pc) {
+    try {
+      pc.onicecandidate = null;
+      pc.ontrack = null;
+      pc.onnegotiationneeded = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      pc.close();
+    } catch {
+      // Ignore
+    }
+    pc = null;
+  }
+
+  remoteStream = null;
+  partnerHasVideo = false;
+  partnerHasAudio = false;
+  remoteAudioBlocked = false;
+  if (remoteVideo) {
+    remoteVideo.srcObject = null;
+  }
+}
+
+function stopCallCompletely() {
+  closePipWindow();
+  closePeerConnection();
+  stopLocalTracks(['audio', 'video']);
+  callStatus = 'idle';
+  callError = '';
+}
+
+function sendReaction(emoji) {
+  if (!roomCode || ws?.readyState !== WebSocket.OPEN) {
+    return { ok: false, error: 'Not connected to a room.' };
+  }
+  const clean = typeof emoji === 'string' ? emoji.trim().slice(0, 16) : '';
+  if (!clean) {
+    return { ok: false, error: 'Invalid reaction.' };
+  }
+  sendWs({ type: 'reaction', emoji: clean });
+  forwardToBoundContent({
+    type: 'show_reaction',
+    emoji: clean,
+    sender: myName || 'You',
+  });
+  log('Sent reaction:', clean);
+  return { ok: true };
+}
+
+function nudgePipVideosPlayback() {
+  if (remoteVideo && remoteVideo.srcObject && remoteVideo.paused) {
+    remoteVideo.volume = partnerVolume;
+    remoteVideo.play().catch(() => {});
+  }
+  if (localVideo && localVideo.srcObject && localVideo.paused) {
+    localVideo.play().catch(() => {});
+  }
+}
+
+function restoreCamsFromPip() {
+  if (camsDock && camsGrid && camsGrid.parentNode !== camsDock) {
+    camsDock.appendChild(camsGrid);
+    nudgePipVideosPlayback();
+  }
+  if (camsDockPlaceholder) {
+    camsDockPlaceholder.classList.add('hidden');
+  }
+}
+
+function syncPipWindow() {
+  if (!pipWindow || pipWindow.closed || !pipRefs) return;
+
+  const { btnMic, btnCam } = pipRefs;
+
+  if (btnMic) {
+    btnMic.disabled = !hasAudioTrack;
+    btnMic.textContent = micMuted ? 'Unmute' : 'Mute';
+  }
+  if (btnCam) {
+    btnCam.disabled = !roomCode;
+    btnCam.textContent = camEnabled && hasVideoTrack ? 'Cam Off' : 'Cam On';
+  }
+}
+
+function closePipWindow() {
+  const win = pipWindow;
+  pipWindow = null;
+  pipRefs = null;
+  restoreCamsFromPip();
+  if (win && !win.closed) {
+    try {
+      win.close();
+    } catch {
+      // Ignore
+    }
+  }
+  if (typeof document !== 'undefined' && document.pictureInPictureElement) {
+    document.exitPictureInPicture().catch(() => {});
+  }
+  if (pipMode !== 'none') {
+    pipMode = 'none';
+    broadcastUiState();
+  }
+}
+
+async function openVideoPip() {
+  if (
+    typeof document === 'undefined' ||
+    !document.pictureInPictureEnabled ||
+    !remoteVideo ||
+    typeof remoteVideo.requestPictureInPicture !== 'function'
+  ) {
+    callError = 'Picture-in-Picture is not supported in this browser.';
+    broadcastUiState();
+    return { ok: false, error: callError };
+  }
+
+  if (document.pictureInPictureElement) {
+    await document.exitPictureInPicture().catch(() => {});
+    return { ok: true };
+  }
+
+  if (!remoteVideo.srcObject || !partnerHasVideo) {
+    callError = 'Video PiP needs partner video active. Use Pop Out Cams (Document PiP) or wait for partner camera.';
+    broadcastUiState();
+    return { ok: false, error: callError };
+  }
+
+  try {
+    unmuteRemoteAudio();
+    await remoteVideo.requestPictureInPicture();
+    log('Opened standard Video PiP fallback.');
+    chrome.runtime.sendMessage({ target: 'background', type: 'focus_bound_tab' }).catch(() => {});
+    return { ok: true };
+  } catch (err) {
+    callError = `Video PiP failed: ${err?.message || err}`;
+    log(callError);
+    broadcastUiState();
+    return { ok: false, error: callError };
+  }
+}
+
+async function togglePopOutCams() {
+  if (pipWindow && !pipWindow.closed) {
+    closePipWindow();
+    return { ok: true };
+  }
+  if (typeof document !== 'undefined' && document.pictureInPictureElement) {
+    await document.exitPictureInPicture().catch(() => {});
+    return { ok: true };
+  }
+
+  if (pipHint) {
+    pipHint.classList.add('hidden');
+  }
+
+  const docPip = globalThis.documentPictureInPicture;
+  if (!docPip || typeof docPip.requestWindow !== 'function' || !camsGrid) {
+    log('Document PiP unavailable -> falling back to standard Video PiP.');
+    return openVideoPip();
+  }
+
+  // Unlock partner audio inside this direct user click before moving into PiP
+  if (remoteAudioBlocked) {
+    unmuteRemoteAudio();
+  }
+
+  const openedAt = Date.now();
+  try {
+    pipWindow = await docPip.requestWindow({
+      width: 360,
+      height: 270,
+    });
+  } catch (err) {
+    log('Document PiP requestWindow failed, trying Video PiP fallback:', err?.message);
+    return openVideoPip();
+  }
+
+  const doc = pipWindow.document;
+  const style = doc.createElement('style');
+  style.textContent = `
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #090b10;
+      color: #eef2f7;
+      font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+      height: 100vh;
+      width: 100vw;
+      overflow: hidden;
+      position: relative;
+      user-select: none;
+    }
+    .hidden {
+      display: none !important;
+    }
+    .cams-grid {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .cam-tile {
+      overflow: hidden;
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .remote-tile {
+      position: relative;
+      width: 100%;
+      height: 100%;
+    }
+    .local-tile {
+      position: absolute;
+      right: 10px;
+      bottom: 48px;
+      width: 100px;
+      height: 75px;
+      border-radius: 8px;
+      border: 1.5px solid rgba(255, 255, 255, 0.35);
+      background: #0f1117;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.65);
+      z-index: 2;
+    }
+    .cam-tile video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      background: #000;
+    }
+    #localVideo {
+      transform: scaleX(-1);
+    }
+    .cam-empty {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+      text-align: center;
+      font-size: 11px;
+      color: #94a3b8;
+      pointer-events: none;
+    }
+    .cam-badge {
+      position: absolute;
+      left: 8px;
+      top: 8px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(15, 17, 23, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      font-size: 11px;
+      font-weight: 600;
+      color: #f8fafc;
+      z-index: 3;
+    }
+    .local-tile .cam-badge {
+      left: 5px;
+      top: auto;
+      bottom: 4px;
+      padding: 1px 6px;
+      font-size: 9px;
+    }
+    .pip-bar {
+      position: absolute;
+      left: 8px;
+      right: 8px;
+      bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 4px 6px;
+      border-radius: 999px;
+      background: rgba(15, 17, 23, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      z-index: 4;
+      opacity: 0.78;
+      transition: opacity 0.15s ease;
+    }
+    body:hover .pip-bar {
+      opacity: 1;
+    }
+    .pip-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .pip-btn {
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(30, 41, 59, 0.85);
+      color: #f8fafc;
+      border-radius: 999px;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pip-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .pip-react {
+      border: none;
+      background: transparent;
+      cursor: pointer;
+      font-size: 15px;
+      padding: 2px 4px;
+      border-radius: 6px;
+    }
+    .pip-react:hover {
+      background: rgba(255, 255, 255, 0.14);
+    }
+  `;
+  doc.head.appendChild(style);
+
+  // Move live video grid directly into the Document PiP window (zero clone/reset flicker or double audio)
+  doc.body.appendChild(camsGrid);
+  if (camsDockPlaceholder) {
+    camsDockPlaceholder.classList.remove('hidden');
+  }
+  nudgePipVideosPlayback();
+
+  const bar = doc.createElement('div');
+  bar.className = 'pip-bar';
+
+  const leftGroup = doc.createElement('div');
+  leftGroup.className = 'pip-group';
+  const btnMic = doc.createElement('button');
+  btnMic.className = 'pip-btn';
+  btnMic.addEventListener('click', () => toggleMicMute());
+  const btnCam = doc.createElement('button');
+  btnCam.className = 'pip-btn';
+  btnCam.addEventListener('click', () => toggleCamera());
+  leftGroup.appendChild(btnMic);
+  leftGroup.appendChild(btnCam);
+
+  const rightGroup = doc.createElement('div');
+  rightGroup.className = 'pip-group';
+  for (const emoji of ['😂', '❤️', '😱', '🔥']) {
+    const rBtn = doc.createElement('button');
+    rBtn.className = 'pip-react';
+    rBtn.textContent = emoji;
+    rBtn.title = `React ${emoji}`;
+    rBtn.addEventListener('click', () => sendReaction(emoji));
+    rightGroup.appendChild(rBtn);
+  }
+
+  bar.appendChild(leftGroup);
+  bar.appendChild(rightGroup);
+  doc.body.appendChild(bar);
+
+  pipRefs = { btnMic, btnCam };
+  pipMode = 'doc';
+  callError = '';
+  syncPipWindow();
+  broadcastUiState();
+  log('Opened Document PiP window (moved live camsGrid).');
+
+  // Switch focus back to bound video tab shortly after PiP stabilizes
+  const openedWin = pipWindow;
+  setTimeout(() => {
+    if (pipWindow === openedWin && !openedWin.closed) {
+      chrome.runtime.sendMessage({ target: 'background', type: 'focus_bound_tab' }).catch(() => {});
+    }
+  }, 180);
+
+  openedWin.addEventListener('pagehide', () => {
+    const aliveMs = Date.now() - openedAt;
+    log(`Document PiP closed after ${aliveMs}ms.`);
+    const wasCurrent = pipWindow === openedWin;
+    pipWindow = null;
+    pipRefs = null;
+    restoreCamsFromPip();
+    if (wasCurrent && pipMode !== 'none') {
+      pipMode = 'none';
+      broadcastUiState();
+    }
+    if (wasCurrent && aliveMs < 350 && partnerHasVideo) {
+      log('Document PiP closed immediately -> trying Video PiP fallback.');
+      openVideoPip().catch(() => {});
+    }
+  });
+
+  return { ok: true };
+}
+
+function highlightPopOutButton() {
+  if (pipHint) {
+    pipHint.classList.remove('hidden');
+  }
+  if (btnPopOutCams) {
+    btnPopOutCams.classList.add('pulse');
+    clearTimeout(highlightPopoutTimer);
+    highlightPopoutTimer = setTimeout(() => {
+      btnPopOutCams.classList.remove('pulse');
+    }, 4500);
+  }
+}
+
+function attemptIceRestart() {
+  if (!pc || !partnerOnline || ws?.readyState !== WebSocket.OPEN) return;
+  if (iceRestartAttempts >= 3) {
+    callStatus = 'failed';
+    callError = 'Call disconnected. Check network or TURN config and retry.';
+    broadcastUiState();
+    return;
+  }
+  iceRestartAttempts += 1;
+  callStatus = 'reconnecting';
+  callError = '';
+  broadcastUiState();
+  log(`Triggering ICE restart attempt #${iceRestartAttempts}`);
+  if (typeof pc.restartIce === 'function') {
+    pc.restartIce();
+  }
+}
+
+function createPeerConnection(addInitialTransceivers) {
+  if (pc) return pc;
+
+  log('Creating RTCPeerConnection', { iceServersCount: iceServers.length, addInitialTransceivers });
+  pc = new RTCPeerConnection({ iceServers });
+
+  pc.onicecandidate = (event) => {
+    if (!roomCode || ws?.readyState !== WebSocket.OPEN) return;
+    if (event.candidate) {
+      sendWs({
+        type: 'rtc_ice',
+        candidate: typeof event.candidate.toJSON === 'function' ? event.candidate.toJSON() : event.candidate,
+      });
+    }
+  };
+
+  pc.ontrack = (event) => {
+    log('Remote track received:', { kind: event.track.kind, readyState: event.track.readyState });
+    if (!remoteStream) {
+      remoteStream = new MediaStream();
+    }
+    for (const existing of remoteStream.getTracks()) {
+      if (existing.kind === event.track.kind && existing.id !== event.track.id) {
+        remoteStream.removeTrack(existing);
+      }
+    }
+    if (!remoteStream.getTracks().some((t) => t.id === event.track.id)) {
+      remoteStream.addTrack(event.track);
+    }
+    attachRemoteVideo();
+
+    event.track.onended = () => {
+      log('Remote track ended:', event.track.kind);
+      if (remoteStream) {
+        remoteStream.removeTrack(event.track);
+        attachRemoteVideo();
+      }
+    };
+    event.track.onmute = () => {
+      log('Remote track muted:', event.track.kind);
+      broadcastUiState();
+    };
+    event.track.onunmute = () => {
+      log('Remote track unmuted:', event.track.kind);
+      attachRemoteVideo();
+    };
+  };
+
+  pc.onnegotiationneeded = async () => {
+    if (!pc || !roomCode || !partnerOnline || ws?.readyState !== WebSocket.OPEN) return;
+    try {
+      makingOffer = true;
+      if (pc.signalingState !== 'stable') return;
+      await pc.setLocalDescription();
+      log('Sending rtc_offer (negotiationneeded)');
+      sendWs({
+        type: 'rtc_offer',
+        sdp: pc.localDescription.toJSON ? pc.localDescription.toJSON() : pc.localDescription,
+      });
+    } catch (err) {
+      log('onnegotiationneeded failed:', err?.message || err);
+    } finally {
+      makingOffer = false;
+    }
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    if (!pc) return;
+    const state = pc.iceConnectionState;
+    log('ICE connection state ->', state);
+
+    if (state === 'checking') {
+      clearTimeout(disconnectGraceTimer);
+      disconnectGraceTimer = null;
+      if (callStatus !== 'reconnecting') {
+        callStatus = 'connecting';
+      }
+      callError = '';
+      broadcastUiState();
+    } else if (state === 'connected' || state === 'completed') {
+      clearTimeout(disconnectGraceTimer);
+      disconnectGraceTimer = null;
+      iceRestartAttempts = 0;
+      callStatus = 'connected';
+      callError = '';
+      broadcastUiState();
+    } else if (state === 'disconnected') {
+      clearTimeout(disconnectGraceTimer);
+      disconnectGraceTimer = setTimeout(() => {
+        if (pc && pc.iceConnectionState === 'disconnected') {
+          log('ICE disconnected for >10s -> Reconnecting call...');
+          attemptIceRestart();
+        }
+      }, ICE_DISCONNECT_GRACE_MS);
+    } else if (state === 'failed') {
+      clearTimeout(disconnectGraceTimer);
+      disconnectGraceTimer = null;
+      attemptIceRestart();
+    }
+  };
+
+  if (addInitialTransceivers) {
+    const audioTrack = localStream?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+    const videoTrack = localStream?.getVideoTracks().find((t) => t.readyState === 'live') || null;
+
+    if (audioTrack) {
+      audioTrack.enabled = !micMuted;
+      pc.addTransceiver(audioTrack, { direction: 'sendrecv', streams: [localStream] });
+    } else {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+    }
+
+    if (videoTrack && camEnabled) {
+      const videoTransceiver = pc.addTransceiver(videoTrack, {
+        direction: 'sendrecv',
+        streams: [localStream],
+      });
+      applyVideoBitrateCap(videoTransceiver.sender);
+    } else {
+      pc.addTransceiver('video', { direction: 'recvonly' });
+    }
+  }
+
+  return pc;
+}
+
+function startCallPeerConnection(shouldCreateTransceivers) {
+  if (!roomCode || !partnerOnline) return;
+  callStatus = 'connecting';
+  callError = '';
+  createPeerConnection(shouldCreateTransceivers);
+  broadcastUiState();
+}
+
+function scheduleGuestOfferFallback() {
+  clearTimeout(guestOfferFallbackTimer);
+  guestOfferFallbackTimer = setTimeout(() => {
+    if (roomCode && partnerOnline && !pc && ws?.readyState === WebSocket.OPEN) {
+      log('No offer received shortly after joining -> initiating peer connection');
+      startCallPeerConnection(true);
+    }
+  }, 1500);
+}
+
+async function flushPendingIceCandidates() {
+  if (!pc || !pc.remoteDescription) return;
+  const queued = pendingIceCandidates;
+  pendingIceCandidates = [];
+  for (const cand of queued) {
+    try {
+      await pc.addIceCandidate(cand);
+    } catch (err) {
+      log('Queued addIceCandidate failed:', err?.message);
+    }
+  }
+}
+
+async function handleRtcSignalMessage(msg) {
+  if (!roomCode) return;
+  const polite = !isHost;
+
+  try {
+    if (msg.type === 'rtc_offer') {
+      clearTimeout(guestOfferFallbackTimer);
+      if (!pc) {
+        createPeerConnection(false);
+        callStatus = 'connecting';
+      }
+      const offerCollision = makingOffer || pc.signalingState !== 'stable';
+      ignoreOffer = !polite && offerCollision;
+      if (ignoreOffer) {
+        log('Ignored colliding rtc_offer (impolite peer)');
+        return;
+      }
+
+      await pc.setRemoteDescription(msg.sdp);
+      await syncLocalTracksToPeerConnection();
+      await pc.setLocalDescription();
+      log('Sending rtc_answer');
+      sendWs({
+        type: 'rtc_answer',
+        sdp: pc.localDescription.toJSON ? pc.localDescription.toJSON() : pc.localDescription,
+      });
+      await flushPendingIceCandidates();
+      broadcastUiState();
+    } else if (msg.type === 'rtc_answer') {
+      if (!pc) return;
+      if (pc.signalingState !== 'have-local-offer') {
+        log('Ignoring rtc_answer in signalingState=', pc.signalingState);
+        return;
+      }
+      isSettingRemoteAnswerPending = true;
+      await pc.setRemoteDescription(msg.sdp);
+      isSettingRemoteAnswerPending = false;
+      await flushPendingIceCandidates();
+      log('Applied rtc_answer');
+    } else if (msg.type === 'rtc_ice') {
+      if (!pc || !pc.remoteDescription) {
+        pendingIceCandidates.push(msg.candidate);
+        return;
+      }
+      try {
+        await pc.addIceCandidate(msg.candidate);
+      } catch (err) {
+        if (!ignoreOffer) {
+          log('addIceCandidate error:', err?.message);
+        }
+      }
+    }
+  } catch (err) {
+    isSettingRemoteAnswerPending = false;
+    log('RTC signal handling error:', err?.message || err);
+  }
+}
+
+async function startLocalMedia({ focusIfPrompt = true } = {}) {
+  const { camPerm, micPerm } = await refreshMediaPermissionState();
+  if (focusIfPrompt && (camPerm === 'prompt' || micPerm === 'prompt')) {
+    chrome.runtime.sendMessage({ target: 'background', type: 'open_call_tab' }).catch(() => {});
+  }
+
+  callStatus = 'requesting_media';
+  callError = '';
+  broadcastUiState();
+
+  try {
+    const stream = await acquireUserMedia({ wantVideo: true, wantAudio: true });
+    stopLocalTracks(['audio', 'video']);
+    localStream = stream;
+    camEnabled = stream.getVideoTracks().length > 0;
+    micMuted = false;
+
+    for (const track of localStream.getTracks()) {
+      const settings = track.getSettings ? track.getSettings() : {};
+      log(`Captured local ${track.kind} track:`, {
+        label: track.label,
+        width: settings.width,
+        height: settings.height,
+        frameRate: settings.frameRate,
+      });
+      track.addEventListener('ended', () => {
+        log(`Local ${track.kind} track ended.`);
+        if (localStream) localStream.removeTrack(track);
+        attachLocalVideoPreview();
+        syncLocalTracksToPeerConnection().catch(() => {});
+        broadcastUiState();
+      });
+    }
+
+    await refreshMediaPermissionState();
+    attachLocalVideoPreview();
+
+    if (partnerOnline) {
+      if (!pc) {
+        startCallPeerConnection(isHost);
+      } else {
+        await syncLocalTracksToPeerConnection();
+      }
+      callStatus = pc?.iceConnectionState === 'connected' ? 'connected' : 'connecting';
+    } else {
+      callStatus = 'waiting_partner';
+    }
+    broadcastUiState();
+    return { ok: true, state: getUiState() };
+  } catch (err) {
+    await refreshMediaPermissionState();
+    log('getUserMedia failed:', err?.name, err?.message);
+    if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      mediaPermission = 'denied';
+      callError = 'Camera/mic permission denied (sync & chat still work).';
+      addSystemNotice('Camera/mic permission denied — sync & chat will continue working.');
+    } else {
+      callError = err?.message || 'Could not access camera or mic.';
+    }
+    callStatus = partnerOnline && pc ? (pc.iceConnectionState === 'connected' ? 'connected' : 'connecting') : 'idle';
+    broadcastUiState();
+    return { ok: false, error: callError, state: getUiState() };
+  }
+}
+
+async function maybeAutoStartCallMedia() {
+  const { camPerm, micPerm } = await refreshMediaPermissionState();
+  if (camPerm === 'granted' || micPerm === 'granted') {
+    await startLocalMedia({ focusIfPrompt: false });
+  } else if (partnerOnline && isHost && !pc) {
+    startCallPeerConnection(true);
+  } else {
+    broadcastUiState();
+  }
+}
+
+async function toggleMicMute() {
+  if (!hasAudioTrack || !localStream) {
+    return { ok: false, error: 'Microphone is not active.' };
+  }
+  micMuted = !micMuted;
+  for (const track of localStream.getAudioTracks()) {
+    track.enabled = !micMuted;
+  }
+  broadcastUiState();
+  return { ok: true, state: getUiState() };
+}
+
+async function toggleCamera() {
+  if (!roomCode) {
+    return { ok: false, error: 'Join a room first.' };
+  }
+  if (camEnabled && hasVideoTrack) {
+    stopLocalTracks(['video']);
+    await syncLocalTracksToPeerConnection();
+    broadcastUiState();
+    return { ok: true, state: getUiState() };
+  }
+
+  const { camPerm } = await refreshMediaPermissionState();
+  if (camPerm === 'prompt') {
+    chrome.runtime.sendMessage({ target: 'background', type: 'open_call_tab' }).catch(() => {});
+  }
+  try {
+    const camStream = await acquireUserMedia({ wantVideo: true, wantAudio: false });
+    const newVideoTrack = camStream.getVideoTracks()[0];
+    if (!newVideoTrack) {
+      return { ok: false, error: 'No camera found.' };
+    }
+    if (!localStream) {
+      localStream = new MediaStream();
+    }
+    localStream.addTrack(newVideoTrack);
+    camEnabled = true;
+    callError = '';
+    newVideoTrack.addEventListener('ended', () => {
+      if (localStream) localStream.removeTrack(newVideoTrack);
+      attachLocalVideoPreview();
+      syncLocalTracksToPeerConnection().catch(() => {});
+      broadcastUiState();
+    });
+    await refreshMediaPermissionState();
+    attachLocalVideoPreview();
+    if (partnerOnline && !pc) {
+      startCallPeerConnection(isHost);
+    } else {
+      await syncLocalTracksToPeerConnection();
+    }
+    broadcastUiState();
+    return { ok: true, state: getUiState() };
+  } catch (err) {
+    await refreshMediaPermissionState();
+    callError =
+      err.name === 'NotAllowedError'
+        ? 'Camera permission denied (sync & chat still work).'
+        : err?.message || 'Could not start camera.';
+    broadcastUiState();
+    return { ok: false, error: callError, state: getUiState() };
+  }
+}
+
+async function stopUserMediaOnly() {
+  stopLocalTracks(['audio', 'video']);
+  await syncLocalTracksToPeerConnection();
+  callError = '';
+  if (!partnerOnline) {
+    callStatus = 'idle';
+  }
+  broadcastUiState();
+  return { ok: true, state: getUiState() };
+}
+
+async function retryCallConnection() {
+  if (!roomCode || !partnerOnline) {
+    return { ok: false, error: 'Partner is not in the room yet.' };
+  }
+  closePeerConnection();
+  startCallPeerConnection(true);
+  return { ok: true, state: getUiState() };
 }
 
 function startRoomAction(command, sendResponse) {
@@ -1032,6 +2244,62 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return true;
     }
 
+    case 'start_call_media':
+      startLocalMedia({ focusIfPrompt: true })
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Call error' }));
+      return true;
+
+    case 'toggle_mic':
+      toggleMicMute()
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Mic error' }));
+      return true;
+
+    case 'toggle_cam':
+      toggleCamera()
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Camera error' }));
+      return true;
+
+    case 'stop_call_media':
+      stopUserMediaOnly()
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Stop media error' }));
+      return true;
+
+    case 'retry_call':
+      retryCallConnection()
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Retry error' }));
+      return true;
+
+    case 'set_partner_volume':
+      setPartnerVolume(msg.volume);
+      sendResponse({ ok: true, state: getUiState() });
+      return false;
+
+    case 'unmute_remote_audio':
+      unmuteRemoteAudio();
+      sendResponse({ ok: true, state: getUiState() });
+      return false;
+
+    case 'send_reaction': {
+      const res = sendReaction(msg.emoji);
+      sendResponse(res);
+      return false;
+    }
+
+    case 'close_pip':
+      closePipWindow();
+      sendResponse({ ok: true, state: getUiState() });
+      return false;
+
+    case 'highlight_popout':
+      highlightPopOutButton();
+      sendResponse({ ok: true });
+      return false;
+
     case 'local_video_event':
       if (!roomCode || ws?.readyState !== WebSocket.OPEN) return false;
       roomPlaying = Boolean(msg.playing);
@@ -1074,11 +2342,68 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 });
 
+if (btnCallJoin) {
+  btnCallJoin.addEventListener('click', () => {
+    startLocalMedia({ focusIfPrompt: false });
+  });
+}
+if (btnCallMic) {
+  btnCallMic.addEventListener('click', () => {
+    toggleMicMute();
+  });
+}
+if (btnCallCam) {
+  btnCallCam.addEventListener('click', () => {
+    toggleCamera();
+  });
+}
+if (btnCallStop) {
+  btnCallStop.addEventListener('click', () => {
+    stopUserMediaOnly();
+  });
+}
+if (btnPopOutCams) {
+  btnPopOutCams.addEventListener('click', () => {
+    togglePopOutCams();
+  });
+}
+if (btnVideoPip) {
+  btnVideoPip.addEventListener('click', () => {
+    openVideoPip();
+  });
+}
+if (remoteVideo && typeof remoteVideo.addEventListener === 'function') {
+  remoteVideo.addEventListener('enterpictureinpicture', () => {
+    pipMode = 'video';
+    callError = '';
+    broadcastUiState();
+  });
+  remoteVideo.addEventListener('leavepictureinpicture', () => {
+    if (pipMode === 'video') {
+      pipMode = 'none';
+      broadcastUiState();
+    }
+  });
+}
+if (btnUnmuteRemote) {
+  btnUnmuteRemote.addEventListener('click', () => {
+    unmuteRemoteAudio();
+  });
+}
+if (callVolumeSlider) {
+  callVolumeSlider.addEventListener('input', () => {
+    setPartnerVolume(Number(callVolumeSlider.value) / 100);
+  });
+}
+
 (async () => {
   try {
-    const saved = await chrome.storage.local.get(['serverUrl', 'userName']);
+    const saved = await chrome.storage.local.get(['serverUrl', 'userName', 'partnerVolume']);
     if (saved.serverUrl) serverUrl = saved.serverUrl;
     if (saved.userName) myName = saved.userName;
+    if (typeof saved.partnerVolume === 'number' && Number.isFinite(saved.partnerVolume)) {
+      partnerVolume = Math.min(1, Math.max(0, saved.partnerVolume));
+    }
   } catch {
     // Ignore
   }

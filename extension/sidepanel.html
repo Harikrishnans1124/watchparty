@@ -89,6 +89,37 @@
       <button id="btnResyncNow" class="btn secondary">Resync Now</button>
     </div>
 
+    <div class="card call-card">
+      <div class="call-header">
+        <span class="field-label">Voice &amp; Video Call</span>
+        <span id="callStatusBadge" class="badge">Idle</span>
+      </div>
+      <div id="callInfoText" class="hint hidden"></div>
+      <div class="call-actions">
+        <button id="btnStartCall" class="btn primary tiny">Join Call</button>
+        <button id="btnToggleMic" class="btn secondary tiny hidden">Mute Mic</button>
+        <button id="btnToggleCam" class="btn secondary tiny">Cam On</button>
+        <button id="btnStopCall" class="btn danger tiny hidden">Stop</button>
+        <button id="btnPopOutCams" class="btn secondary tiny">Pop Out Cams</button>
+        <button id="btnViewCams" class="btn ghost tiny">View Cams</button>
+      </div>
+      <div class="volume-row">
+        <label class="hint" for="partnerVolumeSlider">Partner Vol</label>
+        <input id="partnerVolumeSlider" type="range" min="0" max="100" value="100" />
+        <span id="partnerVolumeVal" class="hint mono">100%</span>
+      </div>
+    </div>
+
+    <div class="reaction-bar" aria-label="Reactions">
+      <span class="field-label">React</span>
+      <div class="reaction-buttons">
+        <button type="button" class="reaction-btn" data-emoji="😂" title="Laugh">😂</button>
+        <button type="button" class="reaction-btn" data-emoji="❤️" title="Heart">❤️</button>
+        <button type="button" class="reaction-btn" data-emoji="😱" title="Shock">😱</button>
+        <button type="button" class="reaction-btn" data-emoji="🔥" title="Fire">🔥</button>
+      </div>
+    </div>
+
     <div id="chatFeed" class="chat-feed"></div>
 
     <form id="chatForm" class="chat-form">

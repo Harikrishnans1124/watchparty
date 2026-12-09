@@ -1,0 +1,19 @@
+{
+  "name": "watch-party-server",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "HUB",
+        "class_name": "WatchPartyHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["WatchPartyHub"]
+    }
+  ]
+}
