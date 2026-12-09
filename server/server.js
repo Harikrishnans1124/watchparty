@@ -56,6 +56,21 @@ function sanitizeString(value, fallback, maxLen) {
   return trimmed.slice(0, maxLen);
 }
 
+function sanitizeHttpUrl(value, maxLen = 2048) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim().slice(0, maxLen);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return trimmed;
+    }
+  } catch {
+    // Invalid URL
+  }
+  return '';
+}
+
 function sendJson(ws, payload) {
   if (ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
@@ -68,15 +83,21 @@ function sendError(ws, code, message) {
 
 function buildSnapshot(room) {
   const s = room.snapshot;
-  const elapsedMs = s.playing ? Math.max(0, Date.now() - s.updatedAtMs) : 0;
+  const isFrozenByBuffering = room.bufferingPeers.size > 0;
+  const elapsedMs = s.playing && !isFrozenByBuffering ? Math.max(0, Date.now() - s.updatedAtMs) : 0;
   return {
     type: 'snapshot',
     time: s.time,
     playing: s.playing,
     rate: s.rate,
     url: s.url,
+    title: s.title || '',
     seq: s.seq,
     elapsedMs,
+    bufferingPeers: Array.from(room.bufferingPeers.values()).map((p) => ({
+      peerId: p.peerId,
+      name: p.name,
+    })),
   };
 }
 
@@ -122,6 +143,10 @@ function removePeerFromCurrentRoom(ws, notifyPartner = true) {
   if (!existing || existing.ws !== ws) return;
 
   room.peers.delete(removedPeerId);
+  const wasBuffering = room.bufferingPeers.delete(removedPeerId);
+  if (wasBuffering && room.bufferingPeers.size === 0 && room.snapshot.playing) {
+    room.snapshot.updatedAtMs = Date.now();
+  }
   log(`Peer ${removedName} (${removedPeerId}) left room ${room.code}. Remaining: ${room.peers.size}`);
 
   if (notifyPartner) {
@@ -143,17 +168,20 @@ function handleCreateRoom(ws, msg) {
   const peerId = crypto.randomUUID();
   const name = sanitizeString(msg.name, 'Host', 32);
   const clientId = sanitizeString(msg.clientId, '', 64);
-  const url = typeof msg.url === 'string' ? msg.url.slice(0, 2048) : '';
+  const url = sanitizeHttpUrl(msg.url);
+  const title = sanitizeString(msg.title, '', 200);
 
   const room = {
     code,
     peers: new Map(),
+    bufferingPeers: new Map(),
     seq: 0,
     snapshot: {
       time: 0,
       playing: false,
       rate: 1,
       url,
+      title,
       seq: 0,
       updatedAtMs: Date.now(),
     },
@@ -192,6 +220,18 @@ function handleJoinRoom(ws, msg) {
       if (oldPeer.clientId && oldPeer.clientId === clientId && oldPeer.ws !== ws) {
         log(`Replacing stale socket for clientId ${clientId} in room ${code}`);
         room.peers.delete(oldPeerId);
+        if (room.bufferingPeers.delete(oldPeerId)) {
+          if (room.bufferingPeers.size === 0 && room.snapshot.playing) {
+            room.snapshot.updatedAtMs = Date.now();
+          }
+          relayToOthers(room, oldPeerId, {
+            type: 'buffering',
+            from: oldPeerId,
+            name: oldPeer.name,
+            isBuffering: false,
+            time: room.snapshot.time,
+          });
+        }
         oldPeer.ws._replaced = true;
         if (oldPeer.ws._meta) {
           oldPeer.ws._meta.roomCode = null;
@@ -280,6 +320,7 @@ function handleStateUpdate(ws, msg) {
     playing: msg.playing,
     rate: msg.rate,
     url: room.snapshot.url,
+    title: room.snapshot.title,
     seq: room.seq,
     updatedAtMs: Date.now(),
   };
@@ -313,8 +354,13 @@ function handleSyncTick(ws, msg) {
   if (typeof msg.playing !== 'boolean') return;
   if (typeof msg.rate !== 'number' || !Number.isFinite(msg.rate) || msg.rate <= 0 || msg.rate > 16) return;
 
-  // Never let an in-flight sync_tick flip a paused room back to playing
-  if (room.snapshot.playing && msg.playing && (msg.seq === undefined || msg.seq === room.seq)) {
+  // Never let an in-flight sync_tick flip a paused or buffering-frozen room
+  if (
+    room.snapshot.playing &&
+    msg.playing &&
+    room.bufferingPeers.size === 0 &&
+    (msg.seq === undefined || msg.seq === room.seq)
+  ) {
     room.snapshot.time = msg.time;
     room.snapshot.rate = msg.rate;
     room.snapshot.updatedAtMs = Date.now();
@@ -326,6 +372,120 @@ function handleSyncTick(ws, msg) {
     time: msg.time,
     playing: msg.playing,
     rate: msg.rate,
+  });
+}
+
+function handleBuffering(ws, msg) {
+  const meta = ws._meta;
+  const room = meta?.roomCode ? rooms.get(meta.roomCode) : null;
+  if (!room) {
+    sendError(ws, 'NOT_IN_ROOM', 'Join a room first.');
+    return;
+  }
+
+  if (typeof msg.isBuffering !== 'boolean') {
+    sendError(ws, 'INVALID_MESSAGE', 'Invalid buffering flag.');
+    return;
+  }
+
+  const time =
+    typeof msg.time === 'number' && Number.isFinite(msg.time) && msg.time >= 0
+      ? msg.time
+      : room.snapshot.time;
+
+  if (msg.isBuffering) {
+    if (room.bufferingPeers.size === 0 && room.snapshot.playing) {
+      room.snapshot.time = time;
+      room.snapshot.updatedAtMs = Date.now();
+    }
+    room.bufferingPeers.set(meta.peerId, { peerId: meta.peerId, name: meta.name, time });
+  } else {
+    room.bufferingPeers.delete(meta.peerId);
+    if (room.bufferingPeers.size === 0 && room.snapshot.playing) {
+      room.snapshot.time = time;
+      room.snapshot.updatedAtMs = Date.now();
+    }
+  }
+
+  log(`Room ${room.code} buffering=${msg.isBuffering} by ${meta.name} at ${time.toFixed(2)}`);
+
+  relayToOthers(room, meta.peerId, {
+    type: 'buffering',
+    from: meta.peerId,
+    name: meta.name,
+    isBuffering: msg.isBuffering,
+    time,
+  });
+}
+
+function handleSyncEpisode(ws, msg) {
+  const meta = ws._meta;
+  const room = meta?.roomCode ? rooms.get(meta.roomCode) : null;
+  if (!room) {
+    sendError(ws, 'NOT_IN_ROOM', 'Join a room first.');
+    return;
+  }
+
+  const url = sanitizeHttpUrl(msg.url);
+  if (!url) {
+    sendError(ws, 'INVALID_MESSAGE', 'Sync Episode requires a valid http(s) URL.');
+    return;
+  }
+
+  const title = sanitizeString(msg.title, url, 200);
+  const prevUrl = room.snapshot.url;
+  const hasExplicitPlayback =
+    typeof msg.time === 'number' &&
+    Number.isFinite(msg.time) &&
+    msg.time >= 0 &&
+    typeof msg.playing === 'boolean';
+
+  room.seq += 1;
+  room.bufferingPeers.clear();
+
+  if (hasExplicitPlayback) {
+    const rate =
+      typeof msg.rate === 'number' && Number.isFinite(msg.rate) && msg.rate > 0 && msg.rate <= 16
+        ? msg.rate
+        : 1;
+    room.snapshot = {
+      time: msg.time,
+      playing: msg.playing,
+      rate,
+      url,
+      title,
+      seq: room.seq,
+      updatedAtMs: Date.now(),
+    };
+  } else if (url !== prevUrl) {
+    room.snapshot = {
+      time: 0,
+      playing: false,
+      rate: 1,
+      url,
+      title,
+      seq: room.seq,
+      updatedAtMs: Date.now(),
+    };
+  } else {
+    room.snapshot.url = url;
+    room.snapshot.title = title;
+    room.snapshot.seq = room.seq;
+    room.snapshot.updatedAtMs = Date.now();
+  }
+
+  log(`Room ${room.code} seq=${room.seq} sync_episode by ${meta.name}:`, { url, title });
+
+  broadcastToRoom(room, {
+    type: 'sync_episode',
+    from: meta.peerId,
+    name: meta.name,
+    url,
+    title,
+    seq: room.seq,
+    time: room.snapshot.time,
+    playing: room.snapshot.playing,
+    rate: room.snapshot.rate,
   });
 }
 
@@ -426,6 +586,12 @@ wss.on('connection', (ws) => {
         break;
       case 'sync_tick':
         handleSyncTick(ws, msg);
+        break;
+      case 'buffering':
+        handleBuffering(ws, msg);
+        break;
+      case 'sync_episode':
+        handleSyncEpisode(ws, msg);
         break;
       case 'resync_request':
         handleResyncRequest(ws);

@@ -8,6 +8,7 @@
   const DRIFT_IGNORE_SEC = 0.3;
   const DRIFT_STOP_SEC = 0.15;
   const DRIFT_HARD_SEEK_SEC = 2.0;
+  const BUFFERING_DEBOUNCE_MS = 350;
 
   function log(...args) {
     if (DEBUG) {
@@ -43,6 +44,12 @@
   let lastReportedSignature = '';
   let sentFreshLoad = false;
   let autoplayBanner = null;
+  let bufferingBanner = null;
+  let bufferingBannerText = '';
+  let waitingActive = false;
+  let localBuffering = false;
+  let bufferingDebounceTimer = null;
+  let deferredRemoteState = null;
   let destroyed = false;
 
   const videoListeners = [];
@@ -77,6 +84,11 @@
     return pendingRemoteSeek || Date.now() < remoteApplyingUntil;
   }
 
+  function getOverlayMountTarget() {
+    const fsEl = document.fullscreenElement;
+    return fsEl && fsEl.tagName !== 'VIDEO' ? fsEl : document.body;
+  }
+
   function removeAutoplayBanner() {
     if (autoplayBanner) {
       autoplayBanner.remove();
@@ -86,8 +98,7 @@
 
   function showAutoplayBanner() {
     removeAutoplayBanner();
-    const fsEl = document.fullscreenElement;
-    const mountTarget = fsEl && fsEl.tagName !== 'VIDEO' ? fsEl : document.body;
+    const mountTarget = getOverlayMountTarget();
     if (!mountTarget) return;
 
     const btn = document.createElement('button');
@@ -119,6 +130,66 @@
 
     mountTarget.appendChild(btn);
     autoplayBanner = btn;
+  }
+
+  function removeBufferingBanner() {
+    bufferingBannerText = '';
+    if (bufferingBanner) {
+      bufferingBanner.remove();
+      bufferingBanner = null;
+    }
+  }
+
+  function showBufferingBanner(text) {
+    if (!text) {
+      removeBufferingBanner();
+      return;
+    }
+    bufferingBannerText = text;
+    const mountTarget = getOverlayMountTarget();
+    if (!mountTarget) return;
+
+    if (!bufferingBanner) {
+      const pill = document.createElement('div');
+      pill.style.cssText = [
+        'position: fixed',
+        'top: 16px',
+        'left: 50%',
+        'transform: translateX(-50%)',
+        'z-index: 2147483647',
+        'padding: 8px 16px',
+        'border: 1px solid rgba(245, 158, 11, 0.5)',
+        'border-radius: 999px',
+        'background: rgba(17, 24, 39, 0.92)',
+        'color: #fde68a',
+        'font: 600 13px/1.2 system-ui, sans-serif',
+        'box-shadow: 0 8px 24px rgba(0,0,0,0.45)',
+        'pointer-events: none',
+      ].join(';');
+      bufferingBanner = pill;
+    }
+    bufferingBanner.textContent = `Watch Party: ${text}`;
+    if (bufferingBanner.parentNode !== mountTarget) {
+      mountTarget.appendChild(bufferingBanner);
+    }
+  }
+
+  function clearLocalBuffering(emitStop = true) {
+    waitingActive = false;
+    clearTimeout(bufferingDebounceTimer);
+    bufferingDebounceTimer = null;
+    if (!localBuffering) return;
+    localBuffering = false;
+    const currentTime = activeVideo ? activeVideo.currentTime || 0 : 0;
+    log('Local buffering ended at', currentTime.toFixed(2));
+    if (emitStop) {
+      safeSend({
+        target: 'background',
+        type: 'local_buffering',
+        isBuffering: false,
+        time: currentTime,
+      });
+    }
   }
 
   function collectVideos() {
@@ -223,6 +294,9 @@
     });
 
     add('seeked', () => {
+      if (video.readyState >= 3 && !isYouTubeAdPlaying()) {
+        clearLocalBuffering(true);
+      }
       if (pendingRemoteSeek) {
         pendingRemoteSeek = false;
         clearTimeout(seekGuardTimer);
@@ -258,7 +332,50 @@
       }, 110);
     });
 
+    add('playing', () => {
+      if (!isYouTubeAdPlaying()) {
+        clearLocalBuffering(true);
+      }
+    });
+
+    add('canplay', () => {
+      if (!isYouTubeAdPlaying() && !video.seeking) {
+        clearLocalBuffering(true);
+      }
+    });
+
+    add('waiting', () => {
+      if (isYouTubeAdPlaying() || video.paused) return;
+      waitingActive = true;
+      if (localBuffering || bufferingDebounceTimer) return;
+      bufferingDebounceTimer = setTimeout(() => {
+        bufferingDebounceTimer = null;
+        if (
+          destroyed ||
+          activeVideo !== video ||
+          !waitingActive ||
+          video.paused ||
+          isYouTubeAdPlaying() ||
+          localBuffering
+        ) {
+          return;
+        }
+        localBuffering = true;
+        const time = video.currentTime || 0;
+        log('Local buffering started at', time.toFixed(2));
+        safeSend({
+          target: 'background',
+          type: 'local_buffering',
+          isBuffering: true,
+          time,
+        });
+      }, BUFFERING_DEBOUNCE_MS);
+    });
+
     add('pause', () => {
+      if (!isYouTubeAdPlaying()) {
+        clearLocalBuffering(true);
+      }
       reportVideoPresence(true);
       if (isRemoteSuppressed() || isYouTubeAdPlaying()) return;
       if (video.seeking || isSeekingLocally) return;
@@ -270,6 +387,14 @@
           emitLocalEvent('pause');
         }
       }, 120);
+    });
+
+    add('ended', () => {
+      clearLocalBuffering(true);
+    });
+
+    add('emptied', () => {
+      clearLocalBuffering(true);
     });
 
     add('ratechange', () => {
@@ -290,6 +415,26 @@
     add('loadedmetadata', () => {
       userRate = video.playbackRate || 1;
       reportVideoPresence(true);
+      if (deferredRemoteState && activeVideo === video) {
+        const pending = deferredRemoteState;
+        deferredRemoteState = null;
+        if (Date.now() <= pending.expiresAt) {
+          const elapsedSec = pending.msg.playing
+            ? ((Date.now() - pending.receivedAt) / 1000) * (pending.msg.rate || 1)
+            : 0;
+          const adjustedMsg = {
+            ...pending.msg,
+            targetTime:
+              typeof pending.msg.targetTime === 'number'
+                ? pending.msg.targetTime + elapsedSec
+                : undefined,
+          };
+          log('Applying deferred remote state after loadedmetadata:', adjustedMsg);
+          applyRemoteState(adjustedMsg).catch((err) =>
+            log('Deferred applyRemoteState failed:', err?.message),
+          );
+        }
+      }
     });
   }
 
@@ -341,6 +486,7 @@
       if (adNow) {
         log('YouTube ad started — suppressing sync.');
         clearDriftCorrection();
+        clearLocalBuffering(true);
       } else {
         log('YouTube ad ended — restoring rate and requesting resync.');
         remoteApplyingUntil = Date.now() + 800;
@@ -355,6 +501,8 @@
     if (destroyed) return;
     const best = pickBestVideo();
     if (best !== activeVideo) {
+      clearLocalBuffering(true);
+      deferredRemoteState = null;
       activeVideo = best;
       userRate = activeVideo?.playbackRate || 1;
       driftMode = 'none';
@@ -390,6 +538,25 @@
       return { ok: true, deferredByAd: true };
     }
 
+    if (activeVideo.readyState === 0) {
+      deferredRemoteState = {
+        msg,
+        receivedAt: Date.now(),
+        expiresAt: Date.now() + 10000,
+      };
+      log('Video metadata not loaded yet (readyState=0) — deferring remote state.');
+      if (!isYouTube() && msg.playing && activeVideo.paused) {
+        remoteApplyingUntil = Date.now() + 400;
+        activeVideo.play().catch(() => {});
+      }
+      return { ok: true, deferredUntilMetadata: true };
+    }
+    deferredRemoteState = null;
+
+    if (msg.kind === 'buffering_resume') {
+      removeBufferingBanner();
+    }
+
     clearTimeout(playPauseTimer);
     clearTimeout(seekEmitTimer);
     isSeekingLocally = false;
@@ -404,7 +571,9 @@
       : activeVideo.currentTime;
 
     const timeDiff = Math.abs(activeVideo.currentTime - targetTime);
-    const shouldSeek = msg.kind === 'seek' || msg.kind === 'snapshot' ? timeDiff > 0.25 : timeDiff > 0.45;
+    const preciseKind =
+      msg.kind === 'seek' || msg.kind === 'snapshot' || msg.kind === 'buffering_resume';
+    const shouldSeek = preciseKind ? timeDiff > 0.25 : timeDiff > 0.45;
 
     remoteApplyingUntil = Date.now() + 650;
 
@@ -534,6 +703,7 @@
       !activeVideo.paused &&
       !activeVideo.seeking &&
       !pendingRemoteSeek &&
+      !localBuffering &&
       !isYouTubeAdPlaying()
     ) {
       safeSend({
@@ -545,6 +715,19 @@
       });
     }
   }, SYNC_TICK_INTERVAL_MS);
+
+  function onFullscreenChange() {
+    if (bufferingBannerText) {
+      showBufferingBanner(bufferingBannerText);
+    }
+    if (autoplayBanner) {
+      const mountTarget = getOverlayMountTarget();
+      if (mountTarget && autoplayBanner.parentNode !== mountTarget) {
+        mountTarget.appendChild(autoplayBanner);
+      }
+    }
+  }
+  document.addEventListener('fullscreenchange', onFullscreenChange);
 
   function onYtNavigate() {
     log('yt-navigate-finish detected');
@@ -583,6 +766,11 @@
           });
           return false;
 
+        case 'set_buffering_banner':
+          showBufferingBanner(msg.text || '');
+          sendResponse({ ok: true });
+          return false;
+
         default:
           return false;
       }
@@ -599,6 +787,8 @@
   function cleanup() {
     if (destroyed) return;
     destroyed = true;
+    clearLocalBuffering(true);
+    deferredRemoteState = null;
     clearInterval(syncTickTimer);
     clearTimeout(rescanTimer);
     clearTimeout(playPauseTimer);
@@ -607,6 +797,8 @@
     domObserver.disconnect();
     detachVideoListeners();
     removeAutoplayBanner();
+    removeBufferingBanner();
+    document.removeEventListener('fullscreenchange', onFullscreenChange);
     window.removeEventListener('yt-navigate-finish', onYtNavigate);
     if (isContextValid()) {
       chrome.runtime.onMessage.removeListener(onMessage);

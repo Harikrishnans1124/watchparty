@@ -201,6 +201,16 @@ function isBindableUrl(url) {
   return url.startsWith('http://') || url.startsWith('https://') || url.startsWith('file://');
 }
 
+function isHttpUrl(url) {
+  if (typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 async function bindTab(tabId) {
   let tab;
   try {
@@ -415,6 +425,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           ...msg.payload,
           target: 'call',
           boundUrl: state.boundTabUrl,
+          boundTitle: state.boundTabTitle,
         });
         sendResponse(resp);
         break;
@@ -468,8 +479,100 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
 
+      case 'get_bound_episode_info': {
+        if (state.boundTabId === null) {
+          sendResponse({ ok: false, error: 'No video tab bound. Click "Bind This Tab" on your video first.' });
+          return;
+        }
+        let tab;
+        try {
+          tab = await chrome.tabs.get(state.boundTabId);
+        } catch {
+          sendResponse({ ok: false, error: 'Bound video tab was closed. Bind a new video tab.' });
+          return;
+        }
+        if (!isHttpUrl(tab.url)) {
+          sendResponse({
+            ok: false,
+            error: 'Bound tab must be an http:// or https:// webpage to sync episode.',
+          });
+          return;
+        }
+        state.boundTabTitle = tab.title || state.boundTabTitle;
+        state.boundTabUrl = tab.url;
+        await saveState();
+        notifyBindingChanged();
+
+        let videoState = null;
+        if (state.boundFrameId !== null) {
+          try {
+            videoState = await chrome.tabs.sendMessage(
+              state.boundTabId,
+              { target: 'content', type: 'request_video_state' },
+              { frameId: state.boundFrameId },
+            );
+          } catch (err) {
+            log('Could not read videoState for sync_episode:', err?.message);
+          }
+        }
+
+        sendResponse({
+          ok: true,
+          url: tab.url,
+          title: tab.title || tab.url,
+          videoState,
+        });
+        break;
+      }
+
+      case 'navigate_bound_tab': {
+        if (!isHttpUrl(msg.url)) {
+          sendResponse({ ok: false, error: 'Invalid episode URL.' });
+          return;
+        }
+
+        if (state.boundTabId !== null) {
+          try {
+            const tab = await chrome.tabs.get(state.boundTabId);
+            if (tab.url === msg.url) {
+              await chrome.tabs.update(tab.id, { active: true });
+              await probeTabVideos(tab.id);
+              sendResponse({ ok: true, alreadyAtUrl: true, binding: getBindingSnapshot() });
+              return;
+            }
+            state.boundFrameId = null;
+            state.boundTabUrl = msg.url;
+            state.boundTabTitle = msg.title || msg.url;
+            candidatesByTab.delete(tab.id);
+            await saveState();
+            await chrome.tabs.update(tab.id, { url: msg.url, active: true });
+            notifyBindingChanged();
+            sendResponse({ ok: true, navigated: true, binding: getBindingSnapshot() });
+            return;
+          } catch {
+            state.boundTabId = null;
+            state.boundFrameId = null;
+          }
+        }
+
+        const createOpts = { url: msg.url, active: true };
+        if (msg.windowId !== undefined) {
+          createOpts.windowId = msg.windowId;
+        }
+        const created = await chrome.tabs.create(createOpts);
+        state.boundTabId = created.id;
+        state.boundFrameId = null;
+        state.boundTabUrl = msg.url;
+        state.boundTabTitle = msg.title || msg.url;
+        await saveState();
+        notifyBindingChanged();
+        sendResponse({ ok: true, navigated: true, createdTab: true, binding: getBindingSnapshot() });
+        break;
+      }
+
       case 'local_video_event':
       case 'local_sync_tick':
+      case 'local_buffering':
       case 'ad_ended':
       case 'autoplay_blocked': {
         const tabId = sender.tab?.id;
@@ -486,7 +589,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'apply_remote_state':
       case 'apply_drift_tick':
-      case 'request_video_state': {
+      case 'request_video_state':
+      case 'set_buffering_banner': {
         if (state.boundTabId === null || state.boundFrameId === null) {
           sendResponse({ ok: false, error: 'No bound video frame.' });
           return;

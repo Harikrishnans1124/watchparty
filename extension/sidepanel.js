@@ -31,6 +31,14 @@ const roomCodeText = document.getElementById('roomCodeText');
 const btnCopyInvite = document.getElementById('btnCopyInvite');
 const partnerStatus = document.getElementById('partnerStatus');
 const btnLeaveRoom = document.getElementById('btnLeaveRoom');
+const bufferingBanner = document.getElementById('bufferingBanner');
+const episodeBanner = document.getElementById('episodeBanner');
+const episodeSender = document.getElementById('episodeSender');
+const episodeTitle = document.getElementById('episodeTitle');
+const btnJoinEpisode = document.getElementById('btnJoinEpisode');
+const btnDismissEpisode = document.getElementById('btnDismissEpisode');
+const btnSyncEpisode = document.getElementById('btnSyncEpisode');
+const btnResyncNow = document.getElementById('btnResyncNow');
 const chatFeed = document.getElementById('chatFeed');
 const chatForm = document.getElementById('chatForm');
 const chatInput = document.getElementById('chatInput');
@@ -44,6 +52,10 @@ let currentUiState = {
   rttMs: null,
   lastError: '',
   binding: { tabId: null, frameId: null, title: '', url: '', videoInfo: null },
+  localBuffering: false,
+  partnerBuffering: false,
+  partnerBufferingName: null,
+  pendingEpisode: null,
   messages: [],
 };
 
@@ -136,6 +148,35 @@ function renderMessages(messages) {
   lastRenderedFirstId = firstId;
 }
 
+function renderBufferingBanner(state) {
+  if (state.partnerBuffering) {
+    const who = state.partnerBufferingName || state.partnerName || 'Partner';
+    bufferingBanner.textContent = `Waiting for ${who} to buffer…`;
+    bufferingBanner.className = 'status-banner';
+    return;
+  }
+  if (state.localBuffering) {
+    bufferingBanner.textContent = 'Buffering your video — partner is waiting…';
+    bufferingBanner.className = 'status-banner local';
+    return;
+  }
+  bufferingBanner.textContent = '';
+  bufferingBanner.className = 'status-banner hidden';
+}
+
+function renderEpisodeBanner(episode) {
+  if (!episode || !episode.url) {
+    episodeBanner.classList.add('hidden');
+    episodeTitle.textContent = '';
+    episodeBanner.title = '';
+    return;
+  }
+  episodeSender.textContent = `${episode.fromName || 'Partner'} shared an episode`;
+  episodeTitle.textContent = episode.title || episode.url;
+  episodeBanner.title = episode.url;
+  episodeBanner.classList.remove('hidden');
+}
+
 function renderState(next) {
   currentUiState = { ...currentUiState, ...next };
 
@@ -158,10 +199,14 @@ function renderState(next) {
     partnerStatus.textContent = currentUiState.partnerName
       ? `${currentUiState.partnerName} (${currentUiState.partnerOnline ? 'online' : 'disconnected'})`
       : 'Waiting for partner to join…';
+    renderBufferingBanner(currentUiState);
+    renderEpisodeBanner(currentUiState.pendingEpisode);
     renderMessages(currentUiState.messages);
   } else {
     roomView.classList.add('hidden');
     lobbyView.classList.remove('hidden');
+    renderBufferingBanner({});
+    renderEpisodeBanner(null);
   }
 }
 
@@ -298,6 +343,73 @@ btnLeaveRoom.addEventListener('click', async () => {
     renderState(resp.state);
   } else {
     renderState({ roomCode: null, connectionState: 'disconnected', messages: [] });
+  }
+});
+
+btnSyncEpisode.addEventListener('click', async () => {
+  showError('');
+  btnSyncEpisode.disabled = true;
+  try {
+    const resp = await chrome.runtime.sendMessage({ target: 'call', type: 'sync_episode' }).catch(() => null);
+    if (!resp?.ok) {
+      showError(resp?.error || 'Could not push episode.');
+      return;
+    }
+    if (resp.state) renderState(resp.state);
+    btnSyncEpisode.textContent = 'Shared!';
+    setTimeout(() => {
+      btnSyncEpisode.textContent = 'Sync Episode';
+    }, 1500);
+  } finally {
+    btnSyncEpisode.disabled = false;
+  }
+});
+
+btnResyncNow.addEventListener('click', async () => {
+  showError('');
+  btnResyncNow.disabled = true;
+  try {
+    const resp = await chrome.runtime.sendMessage({ target: 'call', type: 'resync_now' }).catch(() => null);
+    if (!resp?.ok) {
+      showError(resp?.error || 'Could not resync.');
+      return;
+    }
+    if (resp.state) renderState(resp.state);
+    btnResyncNow.textContent = 'Resynced!';
+    setTimeout(() => {
+      btnResyncNow.textContent = 'Resync Now';
+    }, 1500);
+  } finally {
+    btnResyncNow.disabled = false;
+  }
+});
+
+btnJoinEpisode.addEventListener('click', async () => {
+  showError('');
+  btnJoinEpisode.disabled = true;
+  try {
+    const windowId = await getCurrentWindowId();
+    const resp = await chrome.runtime.sendMessage({
+      target: 'call',
+      type: 'join_episode',
+      windowId,
+    }).catch(() => null);
+    if (!resp?.ok) {
+      showError(resp?.error || 'Could not open episode.');
+      return;
+    }
+    if (resp.state) renderState(resp.state);
+  } finally {
+    btnJoinEpisode.disabled = false;
+  }
+});
+
+btnDismissEpisode.addEventListener('click', async () => {
+  const resp = await chrome.runtime.sendMessage({ target: 'call', type: 'dismiss_episode' }).catch(() => null);
+  if (resp?.state) {
+    renderState(resp.state);
+  } else {
+    renderEpisodeBanner(null);
   }
 });
 

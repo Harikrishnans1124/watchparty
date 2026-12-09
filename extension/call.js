@@ -51,6 +51,14 @@ let pendingReply = null;
 let lastSeq = 0;
 let inFlightUpdates = 0;
 let lastAppliedStateAt = 0;
+let roomPlaying = false;
+let roomRate = 1;
+let localBuffering = false;
+let partnerBuffering = false;
+let partnerBufferingName = null;
+let pausedForPartnerBuffering = false;
+let pendingEpisode = null;
+let pendingManualResyncReply = null;
 let rttSamples = [];
 let rttMs = null;
 let latencySec = 0;
@@ -103,6 +111,41 @@ function addSystemNotice(text) {
   broadcastUiState();
 }
 
+function isHttpUrl(url) {
+  if (typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function resetRoomSyncState() {
+  roomPlaying = false;
+  roomRate = 1;
+  localBuffering = false;
+  partnerBuffering = false;
+  partnerBufferingName = null;
+  pausedForPartnerBuffering = false;
+  pendingEpisode = null;
+}
+
+function resolveManualResync(result) {
+  if (pendingManualResyncReply) {
+    const fn = pendingManualResyncReply;
+    pendingManualResyncReply = null;
+    fn(result);
+  }
+}
+
+function setVideoBufferingBanner(text) {
+  forwardToBoundContent({
+    type: 'set_buffering_banner',
+    text: text || '',
+  });
+}
+
 function getUiState() {
   return {
     connectionState,
@@ -115,6 +158,10 @@ function getUiState() {
     rttMs,
     lastError,
     binding: bindingInfo,
+    localBuffering,
+    partnerBuffering,
+    partnerBufferingName,
+    pendingEpisode,
     messages,
   };
 }
@@ -241,6 +288,8 @@ function handleServerMessage(msg) {
       inFlightUpdates = 0;
       lastError = '';
       messages = [];
+      resetRoomSyncState();
+      setVideoBufferingBanner('');
       addSystemNotice(`Room ${roomCode} created. Share the code to invite your partner.`);
       log('Room created:', { roomCode, peerId });
       resolvePendingReply({ ok: true, state: getUiState() });
@@ -260,6 +309,15 @@ function handleServerMessage(msg) {
       if (!wasReconnect) {
         messages = [];
         lastSeq = 0;
+        resetRoomSyncState();
+        setVideoBufferingBanner('');
+        if (isHttpUrl(msg.snapshot?.url) && msg.snapshot.url !== bindingInfo?.url) {
+          pendingEpisode = {
+            url: msg.snapshot.url,
+            title: msg.snapshot.title || msg.snapshot.url,
+            fromName: partnerName || 'Partner',
+          };
+        }
         addSystemNotice(
           partnerName
             ? `Joined room ${roomCode} with ${partnerName}.`
@@ -289,6 +347,12 @@ function handleServerMessage(msg) {
     case 'peer_left': {
       const leftName = msg.name || partnerName || 'Partner';
       partnerOnline = false;
+      if (partnerBuffering || pausedForPartnerBuffering) {
+        partnerBuffering = false;
+        partnerBufferingName = null;
+        pausedForPartnerBuffering = false;
+        setVideoBufferingBanner('');
+      }
       addSystemNotice(`${leftName} left the room.`);
       log('Partner left:', leftName);
       break;
@@ -313,23 +377,126 @@ function handleServerMessage(msg) {
 
       lastSeq = msg.seq;
       lastAppliedStateAt = Date.now();
-      const targetTime = msg.playing ? msg.time + latencySec * msg.rate : msg.time;
+      roomPlaying = Boolean(msg.playing);
+      roomRate = typeof msg.rate === 'number' && msg.rate > 0 ? msg.rate : 1;
+      const targetTime = roomPlaying ? msg.time + latencySec * roomRate : msg.time;
+
+      let effectivePlaying = roomPlaying;
+      if (partnerBuffering && roomPlaying) {
+        pausedForPartnerBuffering = true;
+        effectivePlaying = false;
+      } else if (!roomPlaying) {
+        pausedForPartnerBuffering = false;
+        setVideoBufferingBanner('');
+      }
 
       forwardToBoundContent({
         type: 'apply_remote_state',
         kind: msg.kind,
         targetTime,
-        playing: msg.playing,
-        rate: msg.rate,
+        playing: effectivePlaying,
+        rate: roomRate,
       });
 
       log(`Applied remote ${msg.kind} from ${partnerName || 'Partner'}`, {
         seq: msg.seq,
         targetTime: Number(targetTime.toFixed(2)),
-        playing: msg.playing,
-        rate: msg.rate,
+        playing: roomPlaying,
+        effectivePlaying,
+        rate: roomRate,
       });
-      addSystemNotice(describeAction(partnerName || 'Partner', msg.kind, msg.time, msg.rate));
+      addSystemNotice(describeAction(partnerName || 'Partner', msg.kind, msg.time, roomRate));
+      break;
+    }
+
+    case 'buffering': {
+      if (msg.from === peerId) return;
+      const wasPartnerBuffering = partnerBuffering;
+      const isBuf = Boolean(msg.isBuffering);
+      const actorName = msg.name || partnerName || 'Partner';
+      partnerBuffering = isBuf;
+      partnerBufferingName = isBuf ? actorName : null;
+
+      if (isBuf) {
+        log(`Partner ${actorName} started buffering at`, msg.time);
+        if (roomPlaying && !localBuffering) {
+          pausedForPartnerBuffering = true;
+          lastAppliedStateAt = Date.now();
+          forwardToBoundContent({
+            type: 'apply_remote_state',
+            kind: 'buffering_wait',
+            playing: false,
+            rate: roomRate,
+          });
+          setVideoBufferingBanner(`Waiting for ${actorName} to buffer…`);
+        } else if (roomPlaying) {
+          setVideoBufferingBanner(`Waiting for ${actorName} to buffer…`);
+        }
+        if (!wasPartnerBuffering) {
+          addSystemNotice(`Waiting for ${actorName} to buffer…`);
+        } else {
+          broadcastUiState();
+        }
+      } else {
+        log(`Partner ${actorName} finished buffering at`, msg.time);
+        setVideoBufferingBanner('');
+        if (!localBuffering && roomPlaying && pausedForPartnerBuffering) {
+          pausedForPartnerBuffering = false;
+          lastAppliedStateAt = Date.now();
+          const targetTime =
+            typeof msg.time === 'number' && Number.isFinite(msg.time)
+              ? msg.time + latencySec * roomRate
+              : undefined;
+          forwardToBoundContent({
+            type: 'apply_remote_state',
+            kind: 'buffering_resume',
+            targetTime,
+            playing: true,
+            rate: roomRate,
+          });
+          if (wasPartnerBuffering) {
+            addSystemNotice(`${actorName} finished buffering — resuming.`);
+          } else {
+            broadcastUiState();
+          }
+        } else {
+          pausedForPartnerBuffering = false;
+          broadcastUiState();
+        }
+      }
+      break;
+    }
+
+    case 'sync_episode': {
+      if (msg.from === peerId) {
+        lastSeq = Math.max(lastSeq, msg.seq || 0);
+        log('Own sync_episode acknowledged seq=', msg.seq);
+        return;
+      }
+
+      if (typeof msg.seq === 'number') {
+        lastSeq = Math.max(lastSeq, msg.seq);
+      }
+      if (typeof msg.playing === 'boolean') {
+        roomPlaying = msg.playing;
+      }
+      if (typeof msg.rate === 'number' && msg.rate > 0) {
+        roomRate = msg.rate;
+      }
+      partnerBuffering = false;
+      partnerBufferingName = null;
+      pausedForPartnerBuffering = false;
+      setVideoBufferingBanner('');
+
+      const fromName = msg.name || partnerName || 'Partner';
+      const title = msg.title || msg.url;
+      pendingEpisode = {
+        url: msg.url,
+        title,
+        fromName,
+      };
+      log('Received sync_episode:', pendingEpisode);
+      addSystemNotice(`${fromName} shared episode: ${title}`);
       break;
     }
 
@@ -384,22 +551,50 @@ function handleServerMessage(msg) {
 }
 
 function applyIncomingSnapshot(snap) {
+  const manualResync = Boolean(pendingManualResyncReply);
   if (typeof snap.seq === 'number' && snap.seq < lastSeq) {
     log(`Ignoring stale snapshot seq=${snap.seq} < lastSeq=${lastSeq}`);
+    resolveManualResync({ ok: true, stale: true, state: getUiState() });
     return;
   }
 
   lastSeq = snap.seq || 0;
+  roomPlaying = Boolean(snap.playing);
+  roomRate = typeof snap.rate === 'number' && snap.rate > 0 ? snap.rate : 1;
+
+  const otherBuffering = Array.isArray(snap.bufferingPeers)
+    ? snap.bufferingPeers.find((p) => p && p.peerId !== peerId)
+    : null;
+
+  if (otherBuffering) {
+    partnerBuffering = true;
+    partnerBufferingName = otherBuffering.name || partnerName || 'Partner';
+    pausedForPartnerBuffering = roomPlaying;
+    setVideoBufferingBanner(roomPlaying ? `Waiting for ${partnerBufferingName} to buffer…` : '');
+  } else {
+    partnerBuffering = false;
+    partnerBufferingName = null;
+    pausedForPartnerBuffering = false;
+    setVideoBufferingBanner('');
+  }
+
   // Skip applying an untouched initial room snapshot so a freshly opened player isn't force-seeked to 0
-  if (lastSeq === 0 && !snap.playing && (snap.time || 0) === 0) {
+  if (lastSeq === 0 && !roomPlaying && (snap.time || 0) === 0) {
+    if (manualResync) {
+      addSystemNotice('Room is at 0:00 (paused).');
+    } else {
+      broadcastUiState();
+    }
+    resolveManualResync({ ok: true, state: getUiState() });
     return;
   }
 
   lastAppliedStateAt = Date.now();
-  const elapsedSec = snap.playing ? (snap.elapsedMs || 0) / 1000 : 0;
-  const targetTime = snap.playing
-    ? snap.time + (elapsedSec + latencySec) * (snap.rate || 1)
+  const elapsedSec = roomPlaying && !otherBuffering ? (snap.elapsedMs || 0) / 1000 : 0;
+  const targetTime = roomPlaying
+    ? snap.time + (elapsedSec + latencySec) * roomRate
     : snap.time;
+  const effectivePlaying = roomPlaying && !otherBuffering;
 
   log('Applying snapshot:', {
     seq: snap.seq,
@@ -407,16 +602,29 @@ function applyIncomingSnapshot(snap) {
     elapsedMs: snap.elapsedMs,
     latencySec: latencySec.toFixed(3),
     targetTime: targetTime.toFixed(2),
-    playing: snap.playing,
+    playing: roomPlaying,
+    effectivePlaying,
+    partnerBuffering,
   });
 
   forwardToBoundContent({
     type: 'apply_remote_state',
     kind: 'snapshot',
     targetTime,
-    playing: snap.playing,
-    rate: snap.rate || 1,
+    playing: effectivePlaying,
+    rate: roomRate,
   });
+
+  if (manualResync) {
+    addSystemNotice(
+      otherBuffering
+        ? `Resynced to ${formatTime(targetTime)} (waiting for ${partnerBufferingName} to buffer…).`
+        : `Resynced to ${formatTime(targetTime)} (${roomPlaying ? 'playing' : 'paused'}).`,
+    );
+  } else {
+    broadcastUiState();
+  }
+  resolveManualResync({ ok: true, state: getUiState() });
 }
 
 function connectSocket(targetUrl) {
@@ -475,6 +683,7 @@ function connectSocket(targetUrl) {
           name: pendingCommand.name,
           clientId,
           url: pendingCommand.url || '',
+          title: pendingCommand.title || '',
         });
       } else if (pendingCommand.kind === 'join') {
         sendWs({
@@ -524,6 +733,7 @@ function connectSocket(targetUrl) {
       lastError = 'Could not reach server. Check Server URL and ensure server is running.';
       resolvePendingReply({ ok: false, error: lastError });
     }
+    resolveManualResync({ ok: false, error: 'Connection lost during resync.' });
 
     if (roomCode) {
       const delay = BACKOFF_MS[Math.min(reconnectAttempt, BACKOFF_MS.length - 1)];
@@ -550,6 +760,8 @@ function leaveRoom() {
   intentionalClose = true;
   pendingCommand = null;
   clearTimers();
+  resolveManualResync({ ok: false, error: 'Left room.' });
+  setVideoBufferingBanner('');
   if (ws && ws.readyState === WebSocket.OPEN) {
     sendWs({ type: 'leave' });
   }
@@ -567,6 +779,7 @@ function leaveRoom() {
   partnerOnline = false;
   lastSeq = 0;
   inFlightUpdates = 0;
+  resetRoomSyncState();
   rttSamples = [];
   rttMs = null;
   latencySec = 0;
@@ -610,7 +823,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     case 'create_room':
       startRoomAction(
-        { kind: 'create', name: msg.name, serverUrl: msg.serverUrl, url: msg.boundUrl || '' },
+        {
+          kind: 'create',
+          name: msg.name,
+          serverUrl: msg.serverUrl,
+          url: msg.boundUrl || '',
+          title: msg.boundTitle || '',
+        },
         sendResponse,
       );
       return true;
@@ -644,6 +863,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     case 'binding_changed':
       bindingInfo = msg.binding || bindingInfo;
+      if ((bindingInfo.tabId === null || bindingInfo.frameId === null) && localBuffering) {
+        localBuffering = false;
+        if (roomCode && ws?.readyState === WebSocket.OPEN) {
+          sendWs({ type: 'buffering', isBuffering: false, time: 0 });
+        }
+      }
+      if (pendingEpisode && bindingInfo.url && bindingInfo.url === pendingEpisode.url) {
+        pendingEpisode = null;
+      }
       log('Binding updated:', {
         tabId: bindingInfo.tabId,
         frameId: bindingInfo.frameId,
@@ -654,7 +882,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     case 'bound_video_ready':
       bindingInfo = msg.binding || bindingInfo;
-      if (roomCode && ws?.readyState === WebSocket.OPEN && lastSeq > 0) {
+      if (roomCode && ws?.readyState === WebSocket.OPEN && msg.binding?.videoInfo?.hasVideo) {
         log('Bound video became ready in active room -> requesting resync snapshot.');
         sendWs({ type: 'resync_request' });
       }
@@ -672,8 +900,148 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       addSystemNotice('Browser blocked autoplay — click the banner on the video to start playback.');
       return false;
 
+    case 'local_buffering': {
+      if (!roomCode || ws?.readyState !== WebSocket.OPEN) return false;
+      const isBuf = Boolean(msg.isBuffering);
+      const time = typeof msg.time === 'number' && Number.isFinite(msg.time) ? msg.time : 0;
+      if (localBuffering === isBuf) return false;
+      localBuffering = isBuf;
+      sendWs({ type: 'buffering', isBuffering: localBuffering, time });
+      if (!localBuffering && partnerBuffering && roomPlaying && !pausedForPartnerBuffering) {
+        pausedForPartnerBuffering = true;
+        lastAppliedStateAt = Date.now();
+        forwardToBoundContent({
+          type: 'apply_remote_state',
+          kind: 'buffering_wait',
+          playing: false,
+          rate: roomRate,
+        });
+        setVideoBufferingBanner(
+          `Waiting for ${partnerBufferingName || partnerName || 'Partner'} to buffer…`,
+        );
+      }
+      broadcastUiState();
+      return false;
+    }
+
+    case 'sync_episode': {
+      if (!roomCode || ws?.readyState !== WebSocket.OPEN) {
+        sendResponse({ ok: false, error: 'Not connected to a room.' });
+        return false;
+      }
+      (async () => {
+        const info = await chrome.runtime.sendMessage({
+          target: 'background',
+          type: 'get_bound_episode_info',
+        });
+        if (!info?.ok) {
+          sendResponse({ ok: false, error: info?.error || 'Could not read bound tab.' });
+          return;
+        }
+        if (localBuffering) {
+          localBuffering = false;
+          sendWs({ type: 'buffering', isBuffering: false, time: 0 });
+        }
+        const hasVideoState = Boolean(info.videoState?.ok);
+        const time = hasVideoState ? info.videoState.time || 0 : 0;
+        const playing = hasVideoState ? Boolean(info.videoState.playing) : false;
+        const rate = hasVideoState ? info.videoState.rate || 1 : 1;
+
+        roomPlaying = playing;
+        roomRate = rate;
+        partnerBuffering = false;
+        partnerBufferingName = null;
+        pausedForPartnerBuffering = false;
+        pendingEpisode = null;
+        setVideoBufferingBanner('');
+
+        sendWs({
+          type: 'sync_episode',
+          url: info.url,
+          title: info.title,
+          time,
+          playing,
+          rate,
+        });
+        addSystemNotice(`You shared episode: ${info.title}`);
+        sendResponse({ ok: true, state: getUiState() });
+      })().catch((err) => {
+        sendResponse({ ok: false, error: err?.message || 'Failed to push episode.' });
+      });
+      return true;
+    }
+
+    case 'join_episode': {
+      if (!pendingEpisode?.url) {
+        sendResponse({ ok: false, error: 'No pending episode to join.' });
+        return false;
+      }
+      const targetEpisode = pendingEpisode;
+      pendingEpisode = null;
+      broadcastUiState();
+      (async () => {
+        const resp = await chrome.runtime.sendMessage({
+          target: 'background',
+          type: 'navigate_bound_tab',
+          url: targetEpisode.url,
+          title: targetEpisode.title,
+          windowId: msg.windowId,
+        });
+        if (!resp?.ok) {
+          pendingEpisode = targetEpisode;
+          broadcastUiState();
+          sendResponse({ ok: false, error: resp?.error || 'Failed to open episode.' });
+          return;
+        }
+        if (resp.alreadyAtUrl && roomCode && ws?.readyState === WebSocket.OPEN) {
+          sendWs({ type: 'resync_request' });
+        }
+        sendResponse({ ok: true, state: getUiState() });
+      })().catch((err) => {
+        pendingEpisode = targetEpisode;
+        broadcastUiState();
+        sendResponse({ ok: false, error: err?.message || 'Failed to open episode.' });
+      });
+      return true;
+    }
+
+    case 'dismiss_episode':
+      pendingEpisode = null;
+      broadcastUiState();
+      sendResponse({ ok: true, state: getUiState() });
+      return false;
+
+    case 'resync_now': {
+      if (!roomCode || ws?.readyState !== WebSocket.OPEN) {
+        sendResponse({ ok: false, error: 'Not connected to a room.' });
+        return false;
+      }
+      if (bindingInfo?.tabId === null) {
+        sendResponse({ ok: false, error: 'Bind a video tab first before resyncing.' });
+        return false;
+      }
+      resolveManualResync({ ok: false, error: 'Superseded by new resync request.' });
+      const timer = setTimeout(() => {
+        resolveManualResync({ ok: false, error: 'Timed out waiting for room snapshot.' });
+      }, 5000);
+      pendingManualResyncReply = (res) => {
+        clearTimeout(timer);
+        sendResponse(res);
+      };
+      sendWs({ type: 'resync_request' });
+      return true;
+    }
+
     case 'local_video_event':
       if (!roomCode || ws?.readyState !== WebSocket.OPEN) return false;
+      roomPlaying = Boolean(msg.playing);
+      roomRate = typeof msg.rate === 'number' && msg.rate > 0 ? msg.rate : 1;
+      if (!roomPlaying) {
+        pausedForPartnerBuffering = false;
+        setVideoBufferingBanner('');
+      } else if (pausedForPartnerBuffering) {
+        pausedForPartnerBuffering = false;
+      }
       inFlightUpdates += 1;
       sendWs({
         type: 'state_update',

@@ -71,6 +71,24 @@
       <button id="btnLeaveRoom" class="btn danger tiny">Leave</button>
     </div>
 
+    <div id="bufferingBanner" class="status-banner hidden"></div>
+
+    <div id="episodeBanner" class="episode-banner hidden">
+      <div class="episode-info">
+        <div id="episodeSender" class="field-label">Partner shared an episode</div>
+        <div id="episodeTitle" class="episode-title"></div>
+      </div>
+      <div class="episode-actions">
+        <button id="btnJoinEpisode" class="btn primary tiny">Join Episode</button>
+        <button id="btnDismissEpisode" class="btn ghost tiny" title="Dismiss">&#10005;</button>
+      </div>
+    </div>
+
+    <div class="sync-actions">
+      <button id="btnSyncEpisode" class="btn secondary">Sync Episode</button>
+      <button id="btnResyncNow" class="btn secondary">Resync Now</button>
+    </div>
+
     <div id="chatFeed" class="chat-feed"></div>
 
     <form id="chatForm" class="chat-form">
